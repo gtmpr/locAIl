@@ -1,0 +1,459 @@
+use locail_core::{GpuDevice, MeshConfig, NodeInfo, NodeStatus, MDNS_SERVICE_TYPE};
+use anyhow::Result;
+use chrono::Utc;
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use sysinfo::System;
+use tokio::sync::RwLock;
+use tracing::{debug, info, warn};
+
+/// Live cluster registry shared across router, MCP server, and CLI.
+#[derive(Clone)]
+pub struct PeerRegistry {
+    pub local_node_id: String,
+    pub local: Arc<RwLock<NodeInfo>>,
+    pub peers: Arc<RwLock<HashMap<String, NodeInfo>>>,
+    pub discovered_endpoints: Arc<RwLock<HashMap<String, String>>>,
+}
+
+impl PeerRegistry {
+    pub fn new(config: &MeshConfig) -> Self {
+        let node_id = uuid::Uuid::new_v4().to_string();
+        let initial = sample_local_node(&node_id, config, false);
+        let mut endpoints = HashMap::new();
+        for peer_url in &config.node.static_peers {
+            endpoints.insert(peer_url.clone(), peer_url.trim_end_matches('/').to_string());
+        }
+        Self {
+            local_node_id: node_id,
+            local: Arc::new(RwLock::new(initial)),
+            peers: Arc::new(RwLock::new(HashMap::new())),
+            discovered_endpoints: Arc::new(RwLock::new(endpoints)),
+        }
+    }
+
+    /// Returns local node + all discovered peers sorted by routing score descending.
+    pub async fn all_nodes_ranked(&self) -> Vec<NodeInfo> {
+        let mut list = vec![self.local.read().await.clone()];
+        let peers = self.peers.read().await;
+        for peer in peers.values() {
+            if peer.node_id != self.local_node_id {
+                list.push(peer.clone());
+            }
+        }
+        list.sort_by(|a, b| {
+            b.routing_score()
+                .partial_cmp(&a.routing_score())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        list
+    }
+
+    /// Best IDLE node supporting a capability (or any IDLE node with reachable LLM if capability is empty).
+    pub async fn best_idle_llm_node(&self, capability: Option<&str>) -> Option<NodeInfo> {
+        let ranked = self.all_nodes_ranked().await;
+        ranked.into_iter().find(|n| {
+            n.status == NodeStatus::Idle
+                && n.llm_reachable
+                && n.llm_endpoint.is_some()
+                && match capability {
+                    Some(cap) => {
+                        n.capabilities.is_empty()
+                            || n.capabilities.iter().any(|c| c == cap)
+                    }
+                    None => true,
+                }
+        })
+    }
+
+    /// Best IDLE node for remote GPU/Python data execution.
+    pub async fn best_idle_compute_node(&self) -> Option<NodeInfo> {
+        let ranked = self.all_nodes_ranked().await;
+        ranked.into_iter().find(|n| n.status == NodeStatus::Idle)
+    }
+}
+
+/// Samples current machine hardware, GPU/VRAM load, busy state, and available CLI adapters.
+pub fn sample_local_node(node_id: &str, config: &MeshConfig, llm_reachable: bool) -> NodeInfo {
+    let mut sys = System::new_all();
+    sys.refresh_memory();
+
+    let total_ram_gb = bytes_to_gb(sys.total_memory());
+    let free_ram_gb = bytes_to_gb(sys.available_memory());
+
+    let gpus = detect_gpus(
+        total_ram_gb,
+        free_ram_gb,
+        config.telemetry.busy_gpu_util_threshold_pct,
+        config.telemetry.min_free_vram_gb,
+    );
+
+    let mut status = NodeStatus::Idle;
+    let mut status_reason = None;
+
+    for gpu in &gpus {
+        if gpu.external_busy {
+            status = NodeStatus::Busy;
+            status_reason = gpu.busy_reason.clone();
+            break;
+        }
+    }
+
+    let mut cli_adapters = Vec::new();
+    if config.cli_adapters.enable_claude && binary_exists(&config.cli_adapters.claude_bin) {
+        cli_adapters.push("claude".to_string());
+    }
+    if config.cli_adapters.enable_agy && binary_exists(&config.cli_adapters.agy_bin) {
+        cli_adapters.push("agy".to_string());
+    }
+
+    let port = config.listen_port();
+    let local_ip = detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
+
+    NodeInfo {
+        node_id: node_id.to_string(),
+        name: config.resolved_node_name(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        endpoint: format!("http://{}:{}", local_ip, port),
+        llm_endpoint: if config.llm.local_endpoint.is_empty() {
+            None
+        } else {
+            Some(config.llm.local_endpoint.clone())
+        },
+        llm_reachable,
+        status,
+        status_reason,
+        total_ram_gb,
+        free_ram_gb,
+        gpus,
+        capabilities: config.llm.capabilities.clone(),
+        cli_adapters,
+        updated_at: Utc::now(),
+    }
+}
+
+/// Spawns background telemetry polling + mDNS advertisement/discovery + peer health sync.
+pub fn spawn_background_loops(registry: PeerRegistry, config: MeshConfig) {
+    // 1. Local telemetry + local LLM reachability poller
+    let reg_local = registry.clone();
+    let cfg_local = config.clone();
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap_or_default();
+        let interval = Duration::from_secs(cfg_local.telemetry.poll_interval_secs.max(1));
+
+        loop {
+            let llm_ok = check_llm_health(&client, &cfg_local.llm.local_endpoint).await;
+            let info = sample_local_node(&reg_local.local_node_id, &cfg_local, llm_ok);
+            *reg_local.local.write().await = info;
+            tokio::time::sleep(interval).await;
+        }
+    });
+
+    // 2. mDNS LAN advertisement & peer discovery
+    if config.node.enable_mdns {
+        let reg_mdns = registry.clone();
+        let cfg_mdns = config.clone();
+        tokio::spawn(async move {
+            if let Err(err) = run_mdns_loop(reg_mdns, cfg_mdns).await {
+                warn!("mDNS discovery loop stopped: {}", err);
+            }
+        });
+    }
+
+    // 3. Peer HTTP telemetry sync loop
+    let reg_peers = registry.clone();
+    let cfg_peers = config.clone();
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_default();
+        let interval = Duration::from_secs(cfg_peers.telemetry.poll_interval_secs.max(2));
+
+        loop {
+            let endpoints: Vec<(String, String)> = reg_peers
+                .discovered_endpoints
+                .read()
+                .await
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+
+            let local_ep = reg_peers.local.read().await.endpoint.clone();
+
+            for (key, ep) in endpoints {
+                if ep == local_ep {
+                    continue;
+                }
+                let url = format!("{}/api/status", ep.trim_end_matches('/'));
+                match client.get(&url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(mut peer_info) = resp.json::<NodeInfo>().await {
+                            if peer_info.node_id == reg_peers.local_node_id {
+                                continue;
+                            }
+                            // Normalize endpoint to the reachable LAN URL
+                            peer_info.endpoint = ep.clone();
+                            reg_peers.peers.write().await.insert(key, peer_info);
+                        }
+                    }
+                    _ => {
+                        if let Some(existing) = reg_peers.peers.write().await.get_mut(&key) {
+                            existing.status = NodeStatus::Offline;
+                            existing.status_reason = Some("Unreachable / asleep".to_string());
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(interval).await;
+        }
+    });
+}
+
+async fn run_mdns_loop(registry: PeerRegistry, config: MeshConfig) -> Result<()> {
+    let mdns = ServiceDaemon::new()?;
+    let port = config.listen_port();
+    let instance_name = format!(
+        "{}-{}",
+        config.resolved_node_name(),
+        &registry.local_node_id[..6]
+    );
+    let host_name = format!("{}.local.", config.resolved_node_name());
+
+    let mut properties = HashMap::new();
+    properties.insert("node_id".to_string(), registry.local_node_id.clone());
+    properties.insert("os".to_string(), std::env::consts::OS.to_string());
+
+    let service_info = ServiceInfo::new(
+        MDNS_SERVICE_TYPE,
+        &instance_name,
+        &host_name,
+        "",
+        port,
+        Some(properties),
+    )?
+    .enable_addr_auto();
+
+    mdns.register(service_info)?;
+    info!(
+        "mDNS advertising {} on port {} ({})",
+        instance_name, port, MDNS_SERVICE_TYPE
+    );
+
+    let receiver = mdns.browse(MDNS_SERVICE_TYPE)?;
+    loop {
+        match receiver.recv_async().await {
+            Ok(ServiceEvent::ServiceResolved(info)) => {
+                let remote_id = info
+                    .get_property_val_str("node_id")
+                    .unwrap_or("")
+                    .to_string();
+                if remote_id == registry.local_node_id {
+                    continue;
+                }
+                if let Some(addr) = info.get_addresses_v4().into_iter().next() {
+                    let ep = format!("http://{}:{}", addr, info.get_port());
+                    debug!("mDNS discovered peer {} at {}", info.get_fullname(), ep);
+                    registry
+                        .discovered_endpoints
+                        .write()
+                        .await
+                        .insert(info.get_fullname().to_string(), ep);
+                }
+            }
+            Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
+                registry
+                    .discovered_endpoints
+                    .write()
+                    .await
+                    .remove(&fullname);
+                if let Some(peer) = registry.peers.write().await.get_mut(&fullname) {
+                    peer.status = NodeStatus::Offline;
+                    peer.status_reason = Some("mDNS peer departed".to_string());
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!("mDNS browse error: {}", e);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+}
+
+async fn check_llm_health(client: &reqwest::Client, endpoint: &str) -> bool {
+    if endpoint.trim().is_empty() {
+        return false;
+    }
+    let base = endpoint.trim_end_matches('/');
+    // llama-server exposes /health and /v1/models; Ollama exposes /v1/models
+    for path in ["/health", "/v1/models"] {
+        if let Ok(resp) = client.get(format!("{}{}", base, path)).send().await {
+            if resp.status().is_success() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detect_gpus(
+    total_ram_gb: f64,
+    free_ram_gb: f64,
+    busy_util_threshold: u32,
+    min_free_vram_gb: f64,
+) -> Vec<GpuDevice> {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        if let Some(nv_gpus) = detect_nvidia_nvml(busy_util_threshold, min_free_vram_gb) {
+            if !nv_gpus.is_empty() {
+                return nv_gpus;
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let chip = detect_apple_chip_name().unwrap_or_else(|| "Apple Silicon".to_string());
+        // macOS typically allows ~75% of unified memory to be wired for Metal GPU
+        let gpu_budget_gb = (total_ram_gb * 0.75 * 10.0).round() / 10.0;
+        let gpu_free_gb = (free_ram_gb.min(gpu_budget_gb) * 10.0).round() / 10.0;
+        let external_busy = gpu_free_gb < min_free_vram_gb;
+        let busy_reason = if external_busy {
+            Some(format!(
+                "Unified memory low ({:.1} GB free < {:.1} GB threshold)",
+                gpu_free_gb, min_free_vram_gb
+            ))
+        } else {
+            None
+        };
+        let _ = busy_util_threshold;
+        return vec![GpuDevice {
+            name: format!("{} (Unified Memory)", chip),
+            vendor: "apple".to_string(),
+            total_vram_gb: gpu_budget_gb,
+            free_vram_gb: gpu_free_gb,
+            utilization_pct: 0,
+            external_busy,
+            busy_reason,
+        }];
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![GpuDevice {
+            name: "CPU / System Memory".to_string(),
+            vendor: "cpu".to_string(),
+            total_vram_gb: total_ram_gb,
+            free_vram_gb: free_ram_gb,
+            utilization_pct: 0,
+            external_busy: free_ram_gb < min_free_vram_gb,
+            busy_reason: if free_ram_gb < min_free_vram_gb {
+                Some(format!("Free RAM {:.1} GB below threshold", free_ram_gb))
+            } else {
+                None
+            },
+        }]
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn detect_nvidia_nvml(busy_util_threshold: u32, min_free_vram_gb: f64) -> Option<Vec<GpuDevice>> {
+    use nvml_wrapper::Nvml;
+
+    let nvml = Nvml::init().ok()?;
+    let count = nvml.device_count().ok()?;
+    let mut devices = Vec::new();
+
+    for idx in 0..count {
+        if let Ok(dev) = nvml.device_by_index(idx) {
+            let name = dev.name().unwrap_or_else(|_| format!("NVIDIA GPU {}", idx));
+            let mem = dev.memory_info().ok();
+            let util = dev.utilization_rates().ok();
+
+            let total_gb = mem
+                .as_ref()
+                .map(|m| bytes_to_gb(m.total))
+                .unwrap_or(0.0);
+            let free_gb = mem
+                .as_ref()
+                .map(|m| bytes_to_gb(m.free))
+                .unwrap_or(0.0);
+            let util_pct = util.map(|u| u.gpu).unwrap_or(0);
+
+            let (external_busy, busy_reason) = if util_pct >= busy_util_threshold {
+                (
+                    true,
+                    Some(format!(
+                        "GPU utilization {}% >= {}% (active desktop/gaming workload)",
+                        util_pct, busy_util_threshold
+                    )),
+                )
+            } else if free_gb < min_free_vram_gb {
+                (
+                    true,
+                    Some(format!(
+                        "Free VRAM {:.1} GB < {:.1} GB threshold",
+                        free_gb, min_free_vram_gb
+                    )),
+                )
+            } else {
+                (false, None)
+            };
+
+            devices.push(GpuDevice {
+                name,
+                vendor: "nvidia".to_string(),
+                total_vram_gb: total_gb,
+                free_vram_gb: free_gb,
+                utilization_pct: util_pct,
+                external_busy,
+                busy_reason,
+            });
+        }
+    }
+    Some(devices)
+}
+
+#[cfg(target_os = "macos")]
+fn detect_apple_chip_name() -> Option<String> {
+    let out = std::process::Command::new("sysctl")
+        .args(["-n", "machdep.cpu.brand_string"])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn binary_exists(bin: &str) -> bool {
+    let probe = if cfg!(target_os = "windows") {
+        "where"
+    } else {
+        "which"
+    };
+    std::process::Command::new(probe)
+        .arg(bin)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn detect_lan_ip() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    Some(socket.local_addr().ok()?.ip().to_string())
+}
+
+fn bytes_to_gb(bytes: u64) -> f64 {
+    ((bytes as f64) / 1_073_741_824.0 * 10.0).round() / 10.0
+}

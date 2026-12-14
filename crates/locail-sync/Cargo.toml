@@ -1,0 +1,16 @@
+[package]
+name = "locail-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+futures-util.workspace = true
+globset.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+walkdir.workspace = true

@@ -1,0 +1,12 @@
+/target
+/dist
+Cargo.lock
+locail.local.toml
+*.gguf
+*.bin
+*.safetensors
+.DS_Store
+.venv/
+__pycache__/
+node_modules/
+.cache/

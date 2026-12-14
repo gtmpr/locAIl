@@ -1,0 +1,218 @@
+use locail_core::{MeshConfig, NodeInfo, StorageZones};
+use locail_mcp::run_stdio_mcp;
+use locail_router::{build_router, AppState};
+use locail_sandbox::{gc_audit, gc_sweep, run_ephemeral, EphemeralRunRequest};
+use locail_sync::{build_folder_manifest, pull_blob_from_peer};
+use locail_telemetry::{sample_local_node, spawn_background_loops, PeerRegistry};
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tracing::info;
+
+#[derive(Parser)]
+#[command(
+    name = "locail",
+    version,
+    about = "Cross-platform, gaming-aware, zero-clutter P2P AI compute mesh & router"
+)]
+struct Cli {
+    /// Optional explicit path to config TOML
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Write a starter locail.local.toml config file (gitignored)
+    Init,
+    /// Start the symmetric peer daemon, mDNS discovery, OpenAI router, and live dashboard
+    Up,
+    /// Show live local and discovered LAN compute nodes (IDLE / BUSY / OFFLINE)
+    Status,
+    /// Run a command inside an ephemeral Zone 3 sandbox (deleted automatically after exit)
+    Run {
+        /// Optional Zone 1 workspace folder to clone via APFS CoW / reflink
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Keep sandbox after exit instead of deleting immediately
+        #[arg(long, default_value_t = false)]
+        keep: bool,
+        /// Command and arguments to execute
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    /// Audit or sweep Zone 3 sandboxes/traces and Zone 4 model caches (never touches Zone 1)
+    Gc {
+        /// Actually delete stale sandboxes/traces
+        #[arg(long, default_value_t = false)]
+        sweep: bool,
+        /// Also enforce LRU cap on Zone 4 model weights
+        #[arg(long, default_value_t = false)]
+        models: bool,
+    },
+    /// Content-addressed BLAKE3 P2P sync for models and .locailignore-filtered folders
+    Sync {
+        #[command(subcommand)]
+        action: SyncAction,
+    },
+    /// Start the stdio JSON-RPC 2.0 MCP server (for Claude Code, Antigravity, OpenCode, Goose)
+    Mcp,
+}
+
+#[derive(Subcommand)]
+enum SyncAction {
+    /// Print BLAKE3 manifest for a Zone 1 folder (respecting .locailignore)
+    Manifest { path: PathBuf },
+    /// Pull a verified BLAKE3 model blob from a trusted LAN peer
+    Pull {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        hash: String,
+        #[arg(long)]
+        dest: PathBuf,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let config = MeshConfig::load_or_default(cli.config.as_deref())?;
+    let zones = StorageZones::resolve();
+
+    match cli.command {
+        Commands::Init => {
+            let dest = PathBuf::from("locail.local.toml");
+            if dest.exists() {
+                println!("Config already exists at {}", dest.display());
+            } else {
+                let rendered = toml::to_string_pretty(&MeshConfig::default())?;
+                std::fs::write(&dest, rendered)?;
+                println!("Created {} (gitignored). Edit mesh_token & static_peers as needed.", dest.display());
+            }
+        }
+        Commands::Up => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| "locail=info,info".into()),
+                )
+                .init();
+
+            zones.ensure_dirs()?;
+            let registry = PeerRegistry::new(&config);
+            spawn_background_loops(registry.clone(), config.clone());
+
+            let state = AppState {
+                config: Arc::new(config.clone()),
+                registry,
+                zones,
+                http: reqwest::Client::new(),
+            };
+            let app = build_router(state);
+            let listener = tokio::net::TcpListener::bind(&config.node.listen_addr).await?;
+            info!(
+                "locail symmetric daemon listening on http://{} (dashboard + /v1 OpenAI router)",
+                config.node.listen_addr
+            );
+            axum::serve(listener, app).await?;
+        }
+        Commands::Status => {
+            let url = format!("http://127.0.0.1:{}/api/peers", config.listen_port());
+            let nodes: Vec<NodeInfo> = match reqwest::get(&url).await {
+                Ok(resp) if resp.status().is_success() => resp.json().await.unwrap_or_default(),
+                _ => vec![sample_local_node("local", &config, false)],
+            };
+            println!(
+                "{:<20} {:<10} {:<10} {:<32} {:<12}",
+                "NODE", "STATUS", "OS", "PRIMARY GPU / MEMORY", "CLIs"
+            );
+            println!("{}", "-".repeat(88));
+            for n in nodes {
+                let gpu_str = n
+                    .gpus
+                    .first()
+                    .map(|g| {
+                        format!(
+                            "{} ({:.1}/{:.1}GB free)",
+                            g.name, g.free_vram_gb, g.total_vram_gb
+                        )
+                    })
+                    .unwrap_or_else(|| format!("{:.1}/{:.1}GB RAM", n.free_ram_gb, n.total_ram_gb));
+                println!(
+                    "{:<20} {:<10} {:<10} {:<32} {:<12}",
+                    n.name,
+                    format!("{:?}", n.status).to_uppercase(),
+                    n.os,
+                    gpu_str,
+                    n.cli_adapters.join(",")
+                );
+                if let Some(reason) = n.status_reason {
+                    println!("  └─ {}", reason);
+                }
+            }
+        }
+        Commands::Run {
+            workspace,
+            keep,
+            cmd,
+        } => {
+            let req = EphemeralRunRequest {
+                workspace,
+                command: cmd,
+                delete_after_use: !keep,
+                timeout_secs: Some(300),
+            };
+            let res = run_ephemeral(&zones, &req).await?;
+            print!("{}", res.stdout);
+            eprint!("{}", res.stderr);
+            eprintln!(
+                "[locail] run={} exit={} duration={}ms cleaned_up={}",
+                res.run_id, res.exit_code, res.duration_ms, res.cleaned_up
+            );
+            if res.exit_code != 0 {
+                std::process::exit(res.exit_code);
+            }
+        }
+        Commands::Gc { sweep, models } => {
+            if sweep {
+                let report = gc_sweep(
+                    &zones,
+                    config.storage.failed_trace_ttl_hours,
+                    models,
+                    config.storage.max_model_cache_gb,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let audit = gc_audit(&zones)?;
+                println!("{}", serde_json::to_string_pretty(&audit)?);
+            }
+        }
+        Commands::Sync { action } => match action {
+            SyncAction::Manifest { path } => {
+                let manifest = build_folder_manifest(&path)?;
+                println!("{}", serde_json::to_string_pretty(&manifest)?);
+            }
+            SyncAction::Pull { peer, hash, dest } => {
+                let bytes =
+                    pull_blob_from_peer(&peer, "models", &hash, &dest, &config.node.mesh_token)
+                        .await?;
+                println!(
+                    "Verified & pulled {} bytes (blake3={}) -> {}",
+                    bytes,
+                    hash,
+                    dest.display()
+                );
+            }
+        },
+        Commands::Mcp => {
+            run_stdio_mcp(config).await?;
+        }
+    }
+
+    Ok(())
+}

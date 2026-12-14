@@ -1,0 +1,24 @@
+# Default .locailignore — ensures ONLY Zone 1 (clean source code & small data)
+# syncs across trusted peers. Build outputs, venvs, and model weights are excluded.
+.git/
+target/
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+dist/
+build/
+.next/
+.DS_Store
+*.gguf
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.mp4
+*.webm
+playwright-report/
+test-results/

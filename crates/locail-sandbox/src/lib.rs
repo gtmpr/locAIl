@@ -1,0 +1,418 @@
+use locail_core::StorageZones;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::process::Command;
+use tracing::{info, warn};
+use walkdir::WalkDir;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EphemeralRunRequest {
+    pub workspace: Option<PathBuf>,
+    pub command: Vec<String>,
+    #[serde(default = "default_true")]
+    pub delete_after_use: bool,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EphemeralRunResult {
+    pub run_id: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u128,
+    pub cleaned_up: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcAuditReport {
+    pub sandboxes_bytes: u64,
+    pub sandboxes_count: usize,
+    pub traces_bytes: u64,
+    pub traces_count: usize,
+    pub models_bytes: u64,
+    pub models_count: usize,
+    pub total_reclaimable_bytes: u64,
+    pub zone1_protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcSweepReport {
+    pub removed_sandboxes: usize,
+    pub removed_traces: usize,
+    pub evicted_models: Vec<String>,
+    pub freed_bytes: u64,
+}
+
+/// Guard that guarantees Zone 3 ephemeral sandboxes are deleted on drop.
+pub struct EphemeralSandbox {
+    pub run_id: String,
+    pub root: PathBuf,
+    delete_on_drop: bool,
+}
+
+impl EphemeralSandbox {
+    pub fn create(zones: &StorageZones, source_workspace: Option<&Path>, delete_on_drop: bool) -> Result<Self> {
+        zones.ensure_dirs()?;
+        let run_id = format!("run-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let root = zones.sandboxes_dir.join(&run_id);
+        std::fs::create_dir_all(&root)?;
+
+        if let Some(src) = source_workspace {
+            if src.exists() {
+                clone_workspace_cow(src, &root)?;
+            }
+        }
+
+        Ok(Self {
+            run_id,
+            root,
+            delete_on_drop,
+        })
+    }
+
+    pub fn cleanup_now(&mut self) -> bool {
+        self.delete_on_drop = false;
+        if self.root.exists() {
+            match std::fs::remove_dir_all(&self.root) {
+                Ok(_) => true,
+                Err(e) => {
+                    warn!("failed cleaning up sandbox {}: {}", self.root.display(), e);
+                    false
+                }
+            }
+        } else {
+            true
+        }
+    }
+}
+
+impl Drop for EphemeralSandbox {
+    fn drop(&mut self) {
+        if self.delete_on_drop && self.root.exists() {
+            if let Err(e) = std::fs::remove_dir_all(&self.root) {
+                warn!(
+                    "Drop cleanup failed for ephemeral sandbox {}: {}",
+                    self.root.display(),
+                    e
+                );
+            }
+        }
+    }
+}
+
+/// Executes a command inside an isolated Zone 3 sandbox and deletes it immediately after use.
+pub async fn run_ephemeral(
+    zones: &StorageZones,
+    req: &EphemeralRunRequest,
+) -> Result<EphemeralRunResult> {
+    if req.command.is_empty() {
+        anyhow::bail!("command cannot be empty");
+    }
+
+    let mut sandbox = EphemeralSandbox::create(
+        zones,
+        req.workspace.as_deref(),
+        req.delete_after_use,
+    )?;
+    let run_id = sandbox.run_id.clone();
+    let start = Instant::now();
+
+    let mut cmd = Command::new(&req.command[0]);
+    if req.command.len() > 1 {
+        cmd.args(&req.command[1..]);
+    }
+    cmd.current_dir(&sandbox.root);
+    // Keep any temp files, caches, or uv venvs strictly inside this ephemeral sandbox
+    let tmp_dir = sandbox.root.join(".locail-tmp");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    cmd.env("TMPDIR", &tmp_dir);
+    cmd.env("UV_CACHE_DIR", tmp_dir.join("uv-cache"));
+    cmd.env("PIP_CACHE_DIR", tmp_dir.join("pip-cache"));
+
+    let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(300));
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .context("ephemeral sandbox command timed out")?
+        .with_context(|| format!("failed spawning command {:?}", req.command))?;
+
+    let duration_ms = start.elapsed().as_millis();
+    let exit_code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+    let cleaned_up = if req.delete_after_use {
+        sandbox.cleanup_now()
+    } else {
+        false
+    };
+
+    info!(
+        "Ephemeral run {} finished (exit={}, {}ms, cleaned_up={})",
+        run_id, exit_code, duration_ms, cleaned_up
+    );
+
+    Ok(EphemeralRunResult {
+        run_id,
+        exit_code,
+        stdout,
+        stderr,
+        duration_ms,
+        cleaned_up,
+    })
+}
+
+/// Audits disk usage across Zone 3 (sandboxes & traces) and Zone 4 (models).
+/// Zone 1 (user code & data) is NEVER scanned for deletion.
+pub fn gc_audit(zones: &StorageZones) -> Result<GcAuditReport> {
+    zones.ensure_dirs()?;
+    let (sandboxes_bytes, sandboxes_count) = dir_stats(&zones.sandboxes_dir);
+    let (traces_bytes, traces_count) = dir_stats(&zones.traces_dir);
+    let (models_bytes, models_count) = dir_stats(&zones.models_dir);
+
+    Ok(GcAuditReport {
+        sandboxes_bytes,
+        sandboxes_count,
+        traces_bytes,
+        traces_count,
+        models_bytes,
+        models_count,
+        total_reclaimable_bytes: sandboxes_bytes + traces_bytes + models_bytes,
+        zone1_protected: true,
+    })
+}
+
+/// Sweeps stale Zone 3 sandboxes/traces and optionally enforces LRU cap on Zone 4 model weights.
+pub fn gc_sweep(
+    zones: &StorageZones,
+    trace_ttl_hours: u64,
+    sweep_models: bool,
+    max_model_cache_gb: f64,
+) -> Result<GcSweepReport> {
+    zones.ensure_dirs()?;
+    let mut removed_sandboxes = 0;
+    let mut removed_traces = 0;
+    let mut evicted_models = Vec::new();
+    let mut freed_bytes = 0u64;
+
+    // 1. Wipe all leftover Zone 3 sandboxes
+    if let Ok(entries) = std::fs::read_dir(&zones.sandboxes_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let sz = path_size(&path);
+            let res = if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if res.is_ok() {
+                removed_sandboxes += 1;
+                freed_bytes += sz;
+            }
+        }
+    }
+
+    // 2. Prune Zone 3 traces older than TTL (or all if ttl == 0)
+    let ttl = Duration::from_secs(trace_ttl_hours * 3600);
+    let now = SystemTime::now();
+    if let Ok(entries) = std::fs::read_dir(&zones.traces_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let expired = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .map(|age| age >= ttl)
+                .unwrap_or(true);
+
+            if expired {
+                let sz = path_size(&path);
+                let res = if path.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                if res.is_ok() {
+                    removed_traces += 1;
+                    freed_bytes += sz;
+                }
+            }
+        }
+    }
+
+    // 3. Enforce LRU cap on Zone 4 model cache (or wipe if sweep_models && cap == 0)
+    if sweep_models {
+        let cap_bytes = (max_model_cache_gb.max(0.0) * 1_073_741_824.0) as u64;
+        let mut model_files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut total_model_bytes = 0u64;
+
+        if let Ok(entries) = std::fs::read_dir(&zones.models_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let meta = match entry.metadata() {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    let sz = meta.len();
+                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    total_model_bytes += sz;
+                    model_files.push((path, sz, mtime));
+                }
+            }
+        }
+
+        // Oldest accessed/modified first (LRU)
+        model_files.sort_by_key(|(_, _, mtime)| *mtime);
+        for (path, sz, _) in model_files {
+            if total_model_bytes <= cap_bytes {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total_model_bytes = total_model_bytes.saturating_sub(sz);
+                freed_bytes += sz;
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    evicted_models.push(name.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(GcSweepReport {
+        removed_sandboxes,
+        removed_traces,
+        evicted_models,
+        freed_bytes,
+    })
+}
+
+/// Copies a Zone 1 workspace into a Zone 3 sandbox using APFS CoW (macOS), reflink (Linux), or filtered copy.
+fn clone_workspace_cow(src: &Path, dst: &Path) -> Result<()> {
+    let skip_names = [
+        "target",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".cache",
+        ".git",
+    ];
+
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if skip_names.contains(&name_str.as_ref()) {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+
+        #[cfg(target_os = "macos")]
+        {
+            let status = std::process::Command::new("cp")
+                .args(["-c", "-R"])
+                .arg(&from)
+                .arg(&to)
+                .status();
+            if let Ok(s) = status {
+                if s.success() {
+                    continue;
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::process::Command::new("cp")
+                .args(["--reflink=auto", "-R"])
+                .arg(&from)
+                .arg(&to)
+                .status();
+            if let Ok(s) = status {
+                if s.success() {
+                    continue;
+                }
+            }
+        }
+
+        copy_recursive(&from, &to)?;
+    }
+    Ok(())
+}
+
+fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else if src.is_file() {
+        std::fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+fn dir_stats(dir: &Path) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut count = 0usize;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            count += 1;
+            bytes += path_size(&entry.path());
+        }
+    }
+    (bytes, count)
+}
+
+fn path_size(path: &Path) -> u64 {
+    if path.is_file() {
+        return std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    }
+    WalkDir::new(path)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ephemeral_sandbox_runs_and_deletes_after_use() {
+        let tmp = std::env::temp_dir().join(format!("locail-test-{}", uuid::Uuid::new_v4()));
+        let zones = StorageZones {
+            cache_root: tmp.clone(),
+            sandboxes_dir: tmp.join("runs"),
+            traces_dir: tmp.join("traces"),
+            models_dir: tmp.join("models"),
+        };
+        let req = EphemeralRunRequest {
+            workspace: None,
+            command: vec!["echo".into(), "zero-clutter-ok".into()],
+            delete_after_use: true,
+            timeout_secs: Some(10),
+        };
+        let res = run_ephemeral(&zones, &req).await.unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert!(res.stdout.contains("zero-clutter-ok"));
+        assert!(res.cleaned_up);
+
+        let audit = gc_audit(&zones).unwrap();
+        assert_eq!(audit.sandboxes_count, 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

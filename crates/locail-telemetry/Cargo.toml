@@ -1,0 +1,20 @@
+[package]
+name = "locail-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+locail-core = { path = "../locail-core" }
+anyhow.workspace = true
+chrono.workspace = true
+mdns-sd.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+sysinfo.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+nvml-wrapper = "0.10"

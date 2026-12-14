@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>locail — Symmetric Compute Control Plane</title>
+  <style>
+    :root { --bg: #0d1117; --card: #161b22; --border: #30363d; --text: #e6edf3; --muted: #8b949e; --green: #3fb950; --amber: #d29922; --red: #f85149; --blue: #58a6ff; }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; padding: 24px; background: var(--bg); color: var(--text); }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px; }
+    h1 { margin: 0; font-size: 20px; }
+    .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; margin-bottom: 24px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+    .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    .badge { padding: 3px 9px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+    .IDLE { background: rgba(63,185,80,.15); color: var(--green); }
+    .BUSY { background: rgba(210,153,34,.15); color: var(--amber); }
+    .OFFLINE { background: rgba(248,81,73,.15); color: var(--red); }
+    .bar { height: 8px; background: #21262d; border-radius: 4px; overflow: hidden; margin: 6px 0 10px; }
+    .bar > div { height: 100%; background: var(--blue); }
+    .meta { font-size: 12px; color: var(--muted); line-height: 1.5; }
+    button { background: #21262d; color: var(--text); border: 1px solid var(--border); padding: 8px 14px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+    button:hover { border-color: var(--blue); }
+    .section-title { font-size: 14px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 20px 0 10px; }
+    pre { background: #010409; border: 1px solid var(--border); padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>locAIl Control Plane</h1>
+      <div class="sub">Symmetric P2P GPU Mesh · OpenAI Router (<code>/v1</code>) · Zero-Clutter Sandboxes</div>
+    </div>
+    <div style="display:flex; gap:8px;">
+      <button onclick="refresh()">Refresh</button>
+      <button onclick="sweepGc()">Sweep Caches (Zone 3/4)</button>
+    </div>
+  </header>
+
+  <div class="section-title">Discovered Compute Nodes</div>
+  <div id="nodes" class="grid">Loading...</div>
+
+  <div class="section-title">Zero-Clutter Storage (Zone 1 Code/Data Always Protected)</div>
+  <div id="gc" class="card">Loading...</div>
+
+  <script>
+    function fmtBytes(b) {
+      if (b < 1024) return b + " B";
+      if (b < 1048576) return (b/1024).toFixed(1) + " KB";
+      if (b < 1073741824) return (b/1048576).toFixed(1) + " MB";
+      return (b/1073741824).toFixed(2) + " GB";
+    }
+    async function refresh() {
+      const [peersRes, gcRes] = await Promise.all([fetch('/api/peers'), fetch('/api/gc')]);
+      const peers = await peersRes.json();
+      const gc = await gcRes.json();
+
+      document.getElementById('nodes').innerHTML = peers.map(n => {
+        const gpus = (n.gpus || []).map(g => {
+          const used = Math.max(0, g.total_vram_gb - g.free_vram_gb);
+          const pct = g.total_vram_gb > 0 ? Math.min(100, (used / g.total_vram_gb) * 100) : 0;
+          return `<div class="meta"><b>${g.name}</b> — ${g.free_vram_gb.toFixed(1)} / ${g.total_vram_gb.toFixed(1)} GB free (${g.utilization_pct}% util)</div>
+                  <div class="bar"><div style="width:${pct}%"></div></div>`;
+        }).join('');
+        return `<div class="card">
+          <div class="row"><strong>${n.name}</strong><span class="badge ${n.status}">${n.status}</span></div>
+          <div class="meta">${n.os}/${n.arch} · ${n.endpoint}</div>
+          ${n.status_reason ? `<div class="meta" style="color:var(--amber)">Reason: ${n.status_reason}</div>` : ''}
+          <div style="margin-top:10px">${gpus}</div>
+          <div class="meta">LLM: ${n.llm_reachable ? 'Ready (' + (n.llm_endpoint||'') + ')' : 'Not running'} · CLIs: ${(n.cli_adapters||[]).join(', ') || 'none'}</div>
+        </div>`;
+      }).join('');
+
+      document.getElementById('gc').innerHTML = `
+        <div class="row">
+          <div><strong>Zone 3 Sandboxes:</strong> ${gc.sandboxes_count} (${fmtBytes(gc.sandboxes_bytes)})</div>
+          <div><strong>Zone 3 Traces:</strong> ${gc.traces_count} (${fmtBytes(gc.traces_bytes)})</div>
+          <div><strong>Zone 4 Model Cache:</strong> ${gc.models_count} (${fmtBytes(gc.models_bytes)})</div>
+          <span class="badge IDLE">Zone 1 Protected</span>
+        </div>`;
+    }
+    async function sweepGc() {
+      await fetch('/api/gc/sweep', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ sweep_models: false }) });
+      await refresh();
+    }
+    refresh();
+    setInterval(refresh, 4000);
+  </script>
+</body>
+</html>

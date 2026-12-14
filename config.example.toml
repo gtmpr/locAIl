@@ -1,0 +1,52 @@
+# locAIl example configuration (copy to locail.local.toml or ~/.config/locail/config.toml)
+# Every machine (macOS, Windows, Linux) runs the same symmetric binary.
+
+[node]
+# Leave blank to auto-detect machine hostname
+name = ""
+listen_addr = "0.0.0.0:7777"
+enable_mdns = true
+# Shared secret token for trusted peer sync & remote execution (set identical value on trusted nodes)
+mesh_token = "change-me-on-your-trusted-lan"
+
+# Optional static/Tailscale peers (in addition to automatic mDNS LAN discovery)
+static_peers = [
+    # "http://192.168.50.100:7777",
+    # "http://100.64.0.12:7777",
+]
+
+[telemetry]
+poll_interval_secs = 3
+# If a non-mesh process (e.g., a game on your 3090) uses more than this GPU %
+# or leaves less than min_free_vram_gb free, mark this node BUSY and skip it automatically.
+busy_gpu_util_threshold_pct = 35
+min_free_vram_gb = 6.0
+
+[llm]
+# Local llama-server / Ollama / MLX OpenAI-compatible endpoint running on THIS node
+local_endpoint = "http://127.0.0.1:8080"
+# Capabilities this node can serve when IDLE
+capabilities = ["coder-fast", "reasoning-large"]
+
+# Declarative capability aliases mapped to model IDs
+[models.aliases]
+"coder-fast" = "qwen2.5-coder-32b-instruct"
+"vision-gui" = "qwen2.5-vl-7b-instruct"
+"reasoning-large" = "qwen3-32b"
+
+[cli_adapters]
+# Subscription-backed official CLIs (invoked cleanly as headless subagents)
+enable_claude = true
+claude_bin = "claude"
+enable_agy = true
+agy_bin = "agy"
+
+[storage]
+# Zone 3 (Ephemeral sandboxes) & Zone 4 (Model cache) — strictly separated from Zone 1 (your code/data)
+delete_sandboxes_after_use = true
+failed_trace_ttl_hours = 24
+max_model_cache_gb = 40.0
+# Explicit folders allowed for agent access / P2P folder sync (Zone 1)
+allowed_folders = [
+    # "/Users/you/Projects",
+]
