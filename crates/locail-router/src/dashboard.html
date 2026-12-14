@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>locail — Symmetric Compute Control Plane</title>
+  <title>locAIl — Symmetric Compute Control Plane (v0.2)</title>
   <style>
     :root { --bg: #0d1117; --card: #161b22; --border: #30363d; --text: #e6edf3; --muted: #8b949e; --green: #3fb950; --amber: #d29922; --red: #f85149; --blue: #58a6ff; }
     * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
@@ -12,8 +12,8 @@
     h1 { margin: 0; font-size: 20px; }
     .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
     .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; margin-bottom: 24px; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
-    .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
     .badge { padding: 3px 9px; border-radius: 99px; font-size: 11px; font-weight: 600; }
     .IDLE { background: rgba(63,185,80,.15); color: var(--green); }
     .BUSY { background: rgba(210,153,34,.15); color: var(--amber); }
@@ -23,15 +23,15 @@
     .meta { font-size: 12px; color: var(--muted); line-height: 1.5; }
     button { background: #21262d; color: var(--text); border: 1px solid var(--border); padding: 8px 14px; border-radius: 6px; cursor: pointer; font-size: 13px; }
     button:hover { border-color: var(--blue); }
-    .section-title { font-size: 14px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 20px 0 10px; }
-    pre { background: #010409; border: 1px solid var(--border); padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12px; }
+    input { background: #010409; color: var(--text); border: 1px solid var(--border); padding: 7px 10px; border-radius: 6px; font-size: 13px; min-width: 260px; }
+    .section-title { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 20px 0 10px; }
   </style>
 </head>
 <body>
   <header>
     <div>
-      <h1>locAIl Control Plane</h1>
-      <div class="sub">Symmetric P2P GPU Mesh · OpenAI Router (<code>/v1</code>) · Zero-Clutter Sandboxes</div>
+      <h1>locAIl Control Plane <span class="badge IDLE">v0.2</span></h1>
+      <div class="sub">Symmetric P2P GPU Mesh · OpenAI Router (<code>/v1</code>) · RPC Pool · Zero-Clutter Sandboxes</div>
     </div>
     <div style="display:flex; gap:8px;">
       <button onclick="refresh()">Refresh</button>
@@ -41,6 +41,23 @@
 
   <div class="section-title">Discovered Compute Nodes</div>
   <div id="nodes" class="grid">Loading...</div>
+
+  <div class="section-title">Local LLM &amp; ~96GB RPC Pool Supervisor</div>
+  <div class="card">
+    <div id="llm-status" class="meta" style="margin-bottom:10px">Loading...</div>
+    <div class="row">
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <input id="modelPath" placeholder="Path to local .gguf model" />
+        <input id="rpcPeers" placeholder="Optional RPC peers (ip:50052,...)" />
+        <button onclick="startLlm()">Start llama-server</button>
+        <button onclick="stopLlm()">Stop llama-server</button>
+      </div>
+      <div style="display:flex; gap:8px;">
+        <button onclick="toggleRpc(true)">Join RPC Pool (Start Worker)</button>
+        <button onclick="toggleRpc(false)">Leave RPC Pool</button>
+      </div>
+    </div>
+  </div>
 
   <div class="section-title">Zero-Clutter Storage (Zone 1 Code/Data Always Protected)</div>
   <div id="gc" class="card">Loading...</div>
@@ -53,9 +70,12 @@
       return (b/1073741824).toFixed(2) + " GB";
     }
     async function refresh() {
-      const [peersRes, gcRes] = await Promise.all([fetch('/api/peers'), fetch('/api/gc')]);
+      const [peersRes, gcRes, llmRes] = await Promise.all([
+        fetch('/api/peers'), fetch('/api/gc'), fetch('/api/llm/status')
+      ]);
       const peers = await peersRes.json();
       const gc = await gcRes.json();
+      const llm = await llmRes.json();
 
       document.getElementById('nodes').innerHTML = peers.map(n => {
         const gpus = (n.gpus || []).map(g => {
@@ -64,7 +84,7 @@
           return `<div class="meta"><b>${g.name}</b> — ${g.free_vram_gb.toFixed(1)} / ${g.total_vram_gb.toFixed(1)} GB free (${g.utilization_pct}% util)</div>
                   <div class="bar"><div style="width:${pct}%"></div></div>`;
         }).join('');
-        return `<div class="card">
+        return `<div class="card" style="margin-bottom:0">
           <div class="row"><strong>${n.name}</strong><span class="badge ${n.status}">${n.status}</span></div>
           <div class="meta">${n.os}/${n.arch} · ${n.endpoint}</div>
           ${n.status_reason ? `<div class="meta" style="color:var(--amber)">Reason: ${n.status_reason}</div>` : ''}
@@ -72,6 +92,10 @@
           <div class="meta">LLM: ${n.llm_reachable ? 'Ready (' + (n.llm_endpoint||'') + ')' : 'Not running'} · CLIs: ${(n.cli_adapters||[]).join(', ') || 'none'}</div>
         </div>`;
       }).join('');
+
+      document.getElementById('llm-status').innerHTML =
+        `<b>llama-server:</b> ${llm.llm_running ? 'RUNNING (pid ' + llm.llm_pid + ', model ' + llm.llm_model + ')' : 'Stopped'} &nbsp;|&nbsp; ` +
+        `<b>RPC Worker (Pooled Mode):</b> ${llm.rpc_worker_running ? 'RUNNING on :' + llm.rpc_worker_port : 'Stopped'}`;
 
       document.getElementById('gc').innerHTML = `
         <div class="row">
@@ -81,6 +105,16 @@
           <span class="badge IDLE">Zone 1 Protected</span>
         </div>`;
     }
+    async function startLlm() {
+      const model_path = document.getElementById('modelPath').value.trim();
+      if (!model_path) return alert('Enter a local .gguf model path');
+      const rpcRaw = document.getElementById('rpcPeers').value.trim();
+      const rpc_peers = rpcRaw ? rpcRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+      await fetch('/api/llm/start', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ model_path, rpc_peers }) });
+      await refresh();
+    }
+    async function stopLlm() { await fetch('/api/llm/stop', { method: 'POST' }); await refresh(); }
+    async function toggleRpc(start) { await fetch(start ? '/api/rpc/start' : '/api/rpc/stop', { method: 'POST' }); await refresh(); }
     async function sweepGc() {
       await fetch('/api/gc/sweep', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ sweep_models: false }) });
       await refresh();

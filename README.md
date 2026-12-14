@@ -6,7 +6,7 @@ Designed for developers with heterogeneous personal hardware (e.g., an Apple Sil
 
 ---
 
-## Status: What's Done (v0.1.0)
+## Status: What's Done (v0.2.0)
 
 | Component | Status | Details |
 | :--- | :---: | :--- |
@@ -14,19 +14,20 @@ Designed for developers with heterogeneous personal hardware (e.g., an Apple Sil
 | **LAN Auto-Discovery (`mDNS`)** | Done | Advertises and discovers peers on `_locail._tcp.local.` + supports `static_peers` (LAN/Tailscale). |
 | **Gaming/Workload-Aware Telemetry** | Done | Direct **NVML FFI** (`nvml-wrapper`) on Windows & Linux (auto-marks `BUSY` if a game/app exceeds GPU util or free VRAM thresholds); unified memory telemetry on Apple Silicon macOS. |
 | **OpenAI-Compatible Router (`/v1`)** | Done | `/v1/models` and streaming `/v1/chat/completions` routing across IDLE local LLM nodes (`4090 > 3090 > Mac`) + direct `model: "claude"` / `"agy"` routing. |
+| **LLM & ~96GB RPC Pool Supervisor** | Done | Start/stop local `llama-server` and toggle `rpc-server` workers for cross-machine pooled inference directly from the API or embedded dashboard (`/api/llm/*`, `/api/rpc/*`). |
 | **Subscription CLI Adapters** | Done | Clean headless execution via `claude -p --output-format json` and `agy -p --output-format json` (`/api/delegate/claude`, `/api/delegate/agy`). |
-| **Zero-Clutter Ephemeral Sandboxes** | Done | Zone 3 sandboxes (`~/.cache/locail/runs/`) using APFS `cp -c` (macOS) / reflink (Linux), isolated `TMPDIR`/`UV_CACHE_DIR`, and **automatic delete-after-use** on exit. |
+| **Zero-Clutter Ephemeral Sandboxes & Remote GPU Dispatch** | Done | Zone 3 sandboxes (`~/.cache/locail/runs/`) using APFS `cp -c` (macOS) / reflink (Linux), isolated `TMPDIR`/`UV_CACHE_DIR`, automatic delete-after-use, and `locail run --remote` dispatch to the best IDLE GPU peer (`/api/dispatch/exec`). |
+| **Automated Test Runner (`locail test`)** | Done | Presets for `cli`, `web-playwright`, `desktop-gui`, `mobile-android`, and `mobile-ios`; deletes everything on pass and saves a compact TTL-pruned failure trace in Zone 3 on fail. |
 | **Zero-Clutter Garbage Collection (`locail gc`)** | Done | Disk audit & sweep for Zone 3 sandboxes/traces and Zone 4 LRU model cache; **Zone 1 (user code & data) is never touched**. |
-| **Content-Addressed BLAKE3 Sync** | Done | Streaming BLAKE3 manifests respecting `.locailignore` (syncs only Zone 1 clean code/data) + verified LAN model blob pulls (`/api/sync/models`, `/api/sync/blob/models/:hash`). |
-| **Stdio MCP Server (`locail mcp`)** | Done | Exposes `mesh_status`, `mesh_delegate_claude`, `mesh_delegate_agy`, `mesh_run_ephemeral`, and `mesh_gc` to Claude Code, Antigravity, OpenCode, or Goose. |
-| **Embedded Web Dashboard** | Done | Served directly from the Rust binary at `http://localhost:7777` (live peer cards, VRAM bars, BUSY reasons, one-click GC sweep). |
+| **Trusted LAN Folder & Model Sync** | Done | Multi-peer round-robin BLAKE3 delta sync for `.locailignore`-filtered Zone 1 folders (`locail sync folder`) and Zone 4 model weights (`locail sync pull`). |
+| **Stdio MCP Server (`locail mcp`)** | Done | Exposes `mesh_status`, `mesh_delegate_claude`, `mesh_delegate_agy`, `mesh_run_ephemeral` (with `prefer_remote_gpu`), `mesh_run_test`, and `mesh_gc`. |
+| **Embedded Web Dashboard** | Done | Served directly from the Rust binary at `http://localhost:7777` (live peer cards, VRAM bars, LLM & RPC pool controls, one-click GC sweep). |
 | **CI & Packaging** | Done | GitHub Actions workflow builds `locail-macos-arm64.dmg`, `locail-windows-x86_64.exe`, and `locail-linux-x86_64`. |
 
-### Next Iteration Roadmap (v0.2.0)
-- **`iroh` (`iroh-blobs`) multi-peer QUIC torrenting** for bidirectional folder sync & multi-source model pulls across LAN and NAT.
-- **Auto-supervised `llama-server` & 96GB RPC pool toggle** directly from the dashboard/CLI.
-- **Playwright, Agent S, and Mobile (`adb`/`simctl`) test-runner orchestration** with automatic trace pruning.
-- **Remote GPU Python/PyTorch job dispatch** (`/api/exec` routing to idle 4090/3090 with dataset sync).
+### Next Iteration Roadmap (v0.3.0)
+- **NAT-traversing `iroh` (`iroh-blobs`) QUIC transport** for remote/away-from-home P2P torrenting alongside LAN HTTP.
+- **Auto-evict VRAM on gaming start:** automatically pause supervised `rpc-server`/`llama-server` the instant a game launches on the 3090/4090.
+- **Git worktree diff & apply UI** in the embedded dashboard for visual vibe-coding reviews.
 
 ---
 

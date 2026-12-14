@@ -169,6 +169,80 @@ pub async fn run_ephemeral(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TestTarget {
+    Cli,
+    WebPlaywright,
+    DesktopGui,
+    MobileAndroid,
+    MobileIos,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EphemeralTestRequest {
+    pub target: TestTarget,
+    pub workspace: Option<PathBuf>,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EphemeralTestResult {
+    pub run_id: String,
+    pub target: TestTarget,
+    pub passed: bool,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u128,
+    pub cleaned_up: bool,
+    /// Only populated on failure; automatically pruned after `failed_trace_ttl_hours`.
+    pub saved_trace_path: Option<PathBuf>,
+}
+
+/// Runs automated tests (Web/Playwright, Desktop GUI, Mobile, CLI) inside an ephemeral Zone 3
+/// sandbox. Deletes everything immediately on pass; saves only a compact failure trace on fail.
+pub async fn run_ephemeral_test(
+    zones: &StorageZones,
+    req: &EphemeralTestRequest,
+) -> Result<EphemeralTestResult> {
+    let run_req = EphemeralRunRequest {
+        workspace: req.workspace.clone(),
+        command: req.command.clone(),
+        delete_after_use: true,
+        timeout_secs: req.timeout_secs.or(Some(600)),
+    };
+    let res = run_ephemeral(zones, &run_req).await?;
+    let passed = res.exit_code == 0;
+
+    let saved_trace_path = if !passed {
+        zones.ensure_dirs()?;
+        let trace_file = zones.traces_dir.join(format!("{}-failure.log", res.run_id));
+        let report = format!(
+            "run_id={}\ntarget={:?}\nexit_code={}\nduration_ms={}\n--- STDOUT ---\n{}\n--- STDERR ---\n{}\n",
+            res.run_id, req.target, res.exit_code, res.duration_ms, res.stdout, res.stderr
+        );
+        let _ = std::fs::write(&trace_file, report);
+        Some(trace_file)
+    } else {
+        None
+    };
+
+    Ok(EphemeralTestResult {
+        run_id: res.run_id,
+        target: req.target.clone(),
+        passed,
+        exit_code: res.exit_code,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        duration_ms: res.duration_ms,
+        cleaned_up: res.cleaned_up,
+        saved_trace_path,
+    })
+}
+
 /// Audits disk usage across Zone 3 (sandboxes & traces) and Zone 4 (models).
 /// Zone 1 (user code & data) is NEVER scanned for deletion.
 pub fn gc_audit(zones: &StorageZones) -> Result<GcAuditReport> {
@@ -413,6 +487,49 @@ mod tests {
 
         let audit = gc_audit(&zones).unwrap();
         assert_eq!(audit.sandboxes_count, 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_test_runner_prunes_on_pass_and_saves_trace_on_fail() {
+        let tmp = std::env::temp_dir().join(format!("locail-test-runner-{}", uuid::Uuid::new_v4()));
+        let zones = StorageZones {
+            cache_root: tmp.clone(),
+            sandboxes_dir: tmp.join("runs"),
+            traces_dir: tmp.join("traces"),
+            models_dir: tmp.join("models"),
+        };
+
+        let pass_res = run_ephemeral_test(
+            &zones,
+            &EphemeralTestRequest {
+                target: TestTarget::Cli,
+                workspace: None,
+                command: vec!["echo".into(), "ok".into()],
+                timeout_secs: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(pass_res.passed);
+        assert!(pass_res.cleaned_up);
+        assert!(pass_res.saved_trace_path.is_none());
+
+        let fail_res = run_ephemeral_test(
+            &zones,
+            &EphemeralTestRequest {
+                target: TestTarget::WebPlaywright,
+                workspace: None,
+                command: vec!["sh".into(), "-c".into(), "echo boom >&2; exit 2".into()],
+                timeout_secs: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!fail_res.passed);
+        assert!(fail_res.cleaned_up);
+        assert!(fail_res.saved_trace_path.as_ref().unwrap().exists());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

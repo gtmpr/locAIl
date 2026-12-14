@@ -1,6 +1,11 @@
+pub mod supervisor;
+
 use locail_core::{MeshConfig, NodeInfo, StorageZones};
-use locail_sandbox::{gc_audit, gc_sweep, run_ephemeral, EphemeralRunRequest};
-use locail_sync::build_models_manifest;
+use locail_sandbox::{
+    gc_audit, gc_sweep, run_ephemeral, run_ephemeral_test, EphemeralRunRequest,
+    EphemeralTestRequest,
+};
+use locail_sync::{build_folder_manifest, build_models_manifest};
 use locail_telemetry::PeerRegistry;
 use anyhow::Result;
 use axum::body::Body;
@@ -11,7 +16,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::Arc;
+use supervisor::{LlmSupervisor, StartLlmRequest};
 use tokio::process::Command;
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
@@ -23,6 +30,7 @@ pub struct AppState {
     pub config: Arc<MeshConfig>,
     pub registry: PeerRegistry,
     pub zones: StorageZones,
+    pub supervisor: LlmSupervisor,
     pub http: reqwest::Client,
 }
 
@@ -47,6 +55,17 @@ pub struct SweepRequest {
     pub sweep_models: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RemoteDispatchRequest {
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub prefer_remote_gpu: bool,
+    #[serde(default)]
+    pub workspace: Option<PathBuf>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(serve_dashboard))
@@ -56,10 +75,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/gc", get(get_gc_audit))
         .route("/api/gc/sweep", post(post_gc_sweep))
         .route("/api/exec", post(post_ephemeral_exec))
+        .route("/api/dispatch/exec", post(post_dispatch_exec))
+        .route("/api/test", post(post_ephemeral_test))
+        .route("/api/llm/status", get(get_llm_status))
+        .route("/api/llm/start", post(post_llm_start))
+        .route("/api/llm/stop", post(post_llm_stop))
+        .route("/api/rpc/start", post(post_rpc_start))
+        .route("/api/rpc/stop", post(post_rpc_stop))
         .route("/api/delegate/claude", post(post_delegate_claude))
         .route("/api/delegate/agy", post(post_delegate_agy))
         .route("/api/sync/models", get(get_models_manifest))
         .route("/api/sync/blob/models/:hash", get(get_model_blob))
+        .route("/api/sync/folder/:name/manifest", get(get_folder_manifest))
+        .route("/api/sync/blob/folder/:name/:hash", get(get_folder_blob))
         .route("/v1/models", get(openai_models))
         .route("/v1/chat/completions", post(openai_chat_completions))
         .layer(CorsLayer::permissive())
@@ -71,7 +99,7 @@ async fn serve_dashboard() -> Html<&'static str> {
 }
 
 async fn health() -> impl IntoResponse {
-    Json(json!({ "status": "ok" }))
+    Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
 }
 
 async fn local_status(State(state): State<AppState>) -> Json<NodeInfo> {
@@ -83,7 +111,8 @@ async fn all_peers(State(state): State<AppState>) -> Json<Vec<NodeInfo>> {
 }
 
 async fn get_gc_audit(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
-    let report = gc_audit(&state.zones).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let report =
+        gc_audit(&state.zones).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::to_value(report).unwrap_or_default()))
 }
 
@@ -111,6 +140,119 @@ async fn post_ephemeral_exec(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+}
+
+/// Dispatches an ephemeral command/PyTorch/data job to the best IDLE GPU node on the LAN
+/// (or runs locally in a Zone 3 sandbox if no better remote peer is idle).
+async fn post_dispatch_exec(
+    State(state): State<AppState>,
+    Json(req): Json<RemoteDispatchRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let local_id = state.registry.local_node_id.clone();
+
+    if req.prefer_remote_gpu {
+        if let Some(best) = state.registry.best_idle_compute_node().await {
+            if best.node_id != local_id {
+                let url = format!("{}/api/exec", best.endpoint.trim_end_matches('/'));
+                info!(
+                    "Dispatching remote ephemeral GPU job to idle peer '{}' ({})",
+                    best.name, url
+                );
+                let payload = EphemeralRunRequest {
+                    workspace: None,
+                    command: req.command.clone(),
+                    delete_after_use: true,
+                    timeout_secs: req.timeout_secs,
+                };
+                if let Ok(resp) = state
+                    .http
+                    .post(&url)
+                    .header("X-Locail-Token", &state.config.node.mesh_token)
+                    .json(&payload)
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(mut val) = resp.json::<Value>().await {
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("executed_on".into(), json!(best.name));
+                            }
+                            return Ok(Json(val));
+                        }
+                    }
+                }
+                warn!("Remote GPU dispatch to {} failed; falling back to local sandbox", best.name);
+            }
+        }
+    }
+
+    let local_req = EphemeralRunRequest {
+        workspace: req.workspace,
+        command: req.command,
+        delete_after_use: true,
+        timeout_secs: req.timeout_secs,
+    };
+    let res = run_ephemeral(&state.zones, &local_req)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut val = serde_json::to_value(res).unwrap_or_default();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("executed_on".into(), json!(state.config.resolved_node_name()));
+    }
+    Ok(Json(val))
+}
+
+async fn post_ephemeral_test(
+    State(state): State<AppState>,
+    Json(req): Json<EphemeralTestRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let res = run_ephemeral_test(&state.zones, &req)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+}
+
+async fn get_llm_status(State(state): State<AppState>) -> Json<Value> {
+    let st = state.supervisor.status(state.config.llm.rpc_port).await;
+    Json(serde_json::to_value(st).unwrap_or_default())
+}
+
+async fn post_llm_start(
+    State(state): State<AppState>,
+    Json(req): Json<StartLlmRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let st = state
+        .supervisor
+        .start_llm(&state.config.llm.llama_server_bin, req)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::to_value(st).unwrap_or_default()))
+}
+
+async fn post_llm_stop(State(state): State<AppState>) -> Json<Value> {
+    state.supervisor.stop_llm().await;
+    let st = state.supervisor.status(state.config.llm.rpc_port).await;
+    Json(serde_json::to_value(st).unwrap_or_default())
+}
+
+async fn post_rpc_start(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let st = state
+        .supervisor
+        .start_rpc_worker(
+            &state.config.llm.rpc_server_bin,
+            state.config.llm.rpc_port,
+        )
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::to_value(st).unwrap_or_default()))
+}
+
+async fn post_rpc_stop(State(state): State<AppState>) -> Json<Value> {
+    state.supervisor.stop_rpc_worker().await;
+    let st = state.supervisor.status(state.config.llm.rpc_port).await;
+    Json(serde_json::to_value(st).unwrap_or_default())
 }
 
 async fn post_delegate_claude(
@@ -208,6 +350,58 @@ async fn get_model_blob(
         .unwrap())
 }
 
+fn resolve_allowed_folder(config: &MeshConfig, name: &str) -> Result<PathBuf, (StatusCode, String)> {
+    config
+        .storage
+        .allowed_folders
+        .iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(name))
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::FORBIDDEN,
+                format!("Folder '{}' is not in storage.allowed_folders", name),
+            )
+        })
+}
+
+async fn get_folder_manifest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    verify_mesh_token(&state.config, &headers)?;
+    let root = resolve_allowed_folder(&state.config, &name)?;
+    let manifest = build_folder_manifest(&root)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::to_value(manifest).unwrap_or_default()))
+}
+
+async fn get_folder_blob(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, hash)): Path<(String, String)>,
+) -> Result<Response, (StatusCode, String)> {
+    verify_mesh_token(&state.config, &headers)?;
+    let root = resolve_allowed_folder(&state.config, &name)?;
+    let manifest = build_folder_manifest(&root)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let entry = manifest
+        .files
+        .into_iter()
+        .find(|f| f.blake3 == hash)
+        .ok_or((StatusCode::NOT_FOUND, "folder blob not found".into()))?;
+    let path = root.join(entry.relative_path);
+    let data = tokio::fs::read(&path)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/octet-stream")
+        .body(Body::from(data))
+        .unwrap())
+}
+
 async fn openai_models(State(state): State<AppState>) -> Json<Value> {
     let mut data = Vec::new();
     for alias in state.config.models.aliases.keys() {
@@ -237,7 +431,6 @@ async fn openai_chat_completions(
         .unwrap_or("coder-fast")
         .to_string();
 
-    // Direct CLI adapter routing if explicitly requested as model = "claude" or "agy"
     if requested_model == "claude" || requested_model == "agy" {
         let prompt = extract_last_user_prompt(&payload);
         let bin = if requested_model == "claude" {
@@ -253,7 +446,7 @@ async fn openai_chat_completions(
             .get("result")
             .or_else(|| res.output.get("response"))
             .and_then(|v| v.as_str())
-            .unwrap_or_else(|| "")
+            .unwrap_or("")
             .to_string();
         let oai = json!({
             "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
@@ -269,7 +462,6 @@ async fn openai_chat_completions(
         return Ok(Json(oai).into_response());
     }
 
-    // Find best IDLE node (4090 -> 3090 -> M4 Pro -> any idle peer)
     let resolved_model = state.config.resolve_model_alias(&requested_model);
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("model".to_string(), json!(resolved_model));
@@ -294,7 +486,10 @@ async fn openai_chat_completions(
         .unwrap_or("http://127.0.0.1:8080")
         .trim_end_matches('/');
     let url = format!("{}/v1/chat/completions", llm_base);
-    info!("Routing '{}' -> node '{}' ({})", requested_model, node.name, url);
+    info!(
+        "Routing '{}' -> node '{}' ({})",
+        requested_model, node.name, url
+    );
 
     let upstream = state
         .http
@@ -342,7 +537,10 @@ fn verify_mesh_token(config: &MeshConfig, headers: &HeaderMap) -> Result<(), (St
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if provided != config.node.mesh_token {
-        return Err((StatusCode::UNAUTHORIZED, "Invalid or missing X-Locail-Token".into()));
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Invalid or missing X-Locail-Token".into(),
+        ));
     }
     Ok(())
 }

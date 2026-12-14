@@ -214,6 +214,86 @@ pub async fn pull_blob_from_peer(
     Ok(written)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderSyncReport {
+    pub folder_name: String,
+    pub files_checked: usize,
+    pub files_pulled: usize,
+    pub files_skipped_up_to_date: usize,
+    pub bytes_transferred: u64,
+    pub peers_used: Vec<String>,
+}
+
+/// Delta-syncs a Zone 1 folder from one or more trusted LAN peers ("trusted LAN torrenting").
+/// Only missing or hash-mismatched files are transferred; verified with streaming BLAKE3.
+pub async fn sync_folder_from_peers(
+    peers: &[String],
+    folder_name: &str,
+    dest_dir: &Path,
+    mesh_token: &str,
+) -> Result<FolderSyncReport> {
+    if peers.is_empty() {
+        anyhow::bail!("at least one trusted peer URL is required");
+    }
+    tokio::fs::create_dir_all(dest_dir).await?;
+
+    // Fetch manifest from the first reachable peer
+    let client = reqwest::Client::new();
+    let mut remote_manifest: Option<SyncManifest> = None;
+    for peer in peers {
+        let url = format!(
+            "{}/api/sync/folder/{}/manifest",
+            peer.trim_end_matches('/'),
+            folder_name
+        );
+        if let Ok(resp) = client.get(&url).header("X-Locail-Token", mesh_token).send().await {
+            if resp.status().is_success() {
+                if let Ok(m) = resp.json::<SyncManifest>().await {
+                    remote_manifest = Some(m);
+                    break;
+                }
+            }
+        }
+    }
+    let manifest = remote_manifest.context("could not fetch folder manifest from any peer")?;
+
+    let mut files_pulled = 0usize;
+    let mut files_skipped = 0usize;
+    let mut bytes_transferred = 0u64;
+    let mut peers_used = Vec::new();
+
+    // Round-robin across trusted peers for multi-peer load distribution
+    for (idx, entry) in manifest.files.iter().enumerate() {
+        let target_path = dest_dir.join(&entry.relative_path);
+        if target_path.exists() {
+            if let Ok(existing_hash) = hash_file_blake3(&target_path) {
+                if existing_hash == entry.blake3 {
+                    files_skipped += 1;
+                    continue;
+                }
+            }
+        }
+
+        let peer = &peers[idx % peers.len()];
+        let kind = format!("folder/{}", folder_name);
+        let written = pull_blob_from_peer(peer, &kind, &entry.blake3, &target_path, mesh_token).await?;
+        files_pulled += 1;
+        bytes_transferred += written;
+        if !peers_used.contains(peer) {
+            peers_used.push(peer.clone());
+        }
+    }
+
+    Ok(FolderSyncReport {
+        folder_name: folder_name.to_string(),
+        files_checked: manifest.files.len(),
+        files_pulled,
+        files_skipped_up_to_date: files_skipped,
+        bytes_transferred,
+        peers_used,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

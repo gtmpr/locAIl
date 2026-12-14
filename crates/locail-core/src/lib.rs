@@ -148,6 +148,12 @@ impl Default for TelemetrySection {
 pub struct LlmSection {
     #[serde(default = "default_llm_endpoint")]
     pub local_endpoint: String,
+    #[serde(default = "default_llama_server_bin")]
+    pub llama_server_bin: String,
+    #[serde(default = "default_rpc_server_bin")]
+    pub rpc_server_bin: String,
+    #[serde(default = "default_rpc_port")]
+    pub rpc_port: u16,
     #[serde(default = "default_capabilities")]
     pub capabilities: Vec<String>,
 }
@@ -156,6 +162,9 @@ impl Default for LlmSection {
     fn default() -> Self {
         Self {
             local_endpoint: default_llm_endpoint(),
+            llama_server_bin: default_llama_server_bin(),
+            rpc_server_bin: default_rpc_server_bin(),
+            rpc_port: default_rpc_port(),
             capabilities: default_capabilities(),
         }
     }
@@ -340,6 +349,15 @@ fn default_min_vram() -> f64 {
 }
 fn default_llm_endpoint() -> String {
     "http://127.0.0.1:8080".to_string()
+}
+fn default_llama_server_bin() -> String {
+    "llama-server".to_string()
+}
+fn default_rpc_server_bin() -> String {
+    "rpc-server".to_string()
+}
+fn default_rpc_port() -> u16 {
+    50052
 }
 fn default_capabilities() -> Vec<String> {
     vec!["coder-fast".to_string(), "reasoning-large".to_string()]

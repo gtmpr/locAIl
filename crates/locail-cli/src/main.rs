@@ -1,8 +1,12 @@
 use locail_core::{MeshConfig, NodeInfo, StorageZones};
 use locail_mcp::run_stdio_mcp;
+use locail_router::supervisor::LlmSupervisor;
 use locail_router::{build_router, AppState};
-use locail_sandbox::{gc_audit, gc_sweep, run_ephemeral, EphemeralRunRequest};
-use locail_sync::{build_folder_manifest, pull_blob_from_peer};
+use locail_sandbox::{
+    gc_audit, gc_sweep, run_ephemeral, run_ephemeral_test, EphemeralRunRequest,
+    EphemeralTestRequest, TestTarget,
+};
+use locail_sync::{build_folder_manifest, pull_blob_from_peer, sync_folder_from_peers};
 use locail_telemetry::{sample_local_node, spawn_background_loops, PeerRegistry};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -38,10 +42,25 @@ enum Commands {
         /// Optional Zone 1 workspace folder to clone via APFS CoW / reflink
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Dispatch to best IDLE remote GPU peer (e.g., 4090) via the local daemon
+        #[arg(long, default_value_t = false)]
+        remote: bool,
         /// Keep sandbox after exit instead of deleting immediately
         #[arg(long, default_value_t = false)]
         keep: bool,
         /// Command and arguments to execute
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    /// Run automated tests (cli, web-playwright, desktop-gui, mobile-android, mobile-ios) in an ephemeral sandbox
+    Test {
+        /// Test target preset
+        #[arg(long, default_value = "cli")]
+        target: String,
+        /// Optional Zone 1 workspace folder to clone via APFS CoW / reflink
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Test command and arguments
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
@@ -76,6 +95,18 @@ enum SyncAction {
         #[arg(long)]
         dest: PathBuf,
     },
+    /// Delta-sync an allowed Zone 1 folder across one or more trusted LAN peers
+    Folder {
+        /// Trusted peer URLs (repeat --peer for multi-peer transfer)
+        #[arg(long = "peer", required = true)]
+        peers: Vec<String>,
+        /// Folder name listed in peer's storage.allowed_folders
+        #[arg(long)]
+        name: String,
+        /// Local destination directory
+        #[arg(long)]
+        dest: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -92,7 +123,10 @@ async fn main() -> Result<()> {
             } else {
                 let rendered = toml::to_string_pretty(&MeshConfig::default())?;
                 std::fs::write(&dest, rendered)?;
-                println!("Created {} (gitignored). Edit mesh_token & static_peers as needed.", dest.display());
+                println!(
+                    "Created {} (gitignored). Edit mesh_token & static_peers as needed.",
+                    dest.display()
+                );
             }
         }
         Commands::Up => {
@@ -111,12 +145,14 @@ async fn main() -> Result<()> {
                 config: Arc::new(config.clone()),
                 registry,
                 zones,
+                supervisor: LlmSupervisor::new(),
                 http: reqwest::Client::new(),
             };
             let app = build_router(state);
             let listener = tokio::net::TcpListener::bind(&config.node.listen_addr).await?;
             info!(
-                "locail symmetric daemon listening on http://{} (dashboard + /v1 OpenAI router)",
+                "locAIl v{} symmetric daemon listening on http://{} (dashboard + /v1 OpenAI router + RPC pool)",
+                env!("CARGO_PKG_VERSION"),
                 config.node.listen_addr
             );
             axum::serve(listener, app).await?;
@@ -158,9 +194,22 @@ async fn main() -> Result<()> {
         }
         Commands::Run {
             workspace,
+            remote,
             keep,
             cmd,
         } => {
+            if remote {
+                let url = format!("http://127.0.0.1:{}/api/dispatch/exec", config.listen_port());
+                let payload = serde_json::json!({
+                    "command": cmd,
+                    "workspace": workspace,
+                    "prefer_remote_gpu": true
+                });
+                let resp = reqwest::Client::new().post(&url).json(&payload).send().await?;
+                let val: serde_json::Value = resp.json().await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                return Ok(());
+            }
             let req = EphemeralRunRequest {
                 workspace,
                 command: cmd,
@@ -175,6 +224,30 @@ async fn main() -> Result<()> {
                 res.run_id, res.exit_code, res.duration_ms, res.cleaned_up
             );
             if res.exit_code != 0 {
+                std::process::exit(res.exit_code);
+            }
+        }
+        Commands::Test {
+            target,
+            workspace,
+            cmd,
+        } => {
+            let parsed_target = match target.as_str() {
+                "web-playwright" => TestTarget::WebPlaywright,
+                "desktop-gui" => TestTarget::DesktopGui,
+                "mobile-android" => TestTarget::MobileAndroid,
+                "mobile-ios" => TestTarget::MobileIos,
+                _ => TestTarget::Cli,
+            };
+            let req = EphemeralTestRequest {
+                target: parsed_target,
+                workspace,
+                command: cmd,
+                timeout_secs: Some(600),
+            };
+            let res = run_ephemeral_test(&zones, &req).await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            if !res.passed {
                 std::process::exit(res.exit_code);
             }
         }
@@ -207,6 +280,11 @@ async fn main() -> Result<()> {
                     hash,
                     dest.display()
                 );
+            }
+            SyncAction::Folder { peers, name, dest } => {
+                let report =
+                    sync_folder_from_peers(&peers, &name, &dest, &config.node.mesh_token).await?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
             }
         },
         Commands::Mcp => {
