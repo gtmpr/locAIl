@@ -43,12 +43,15 @@ pub struct NodeInfo {
     pub gpus: Vec<GpuDevice>,
     pub capabilities: Vec<String>,
     pub cli_adapters: Vec<String>,
+    #[serde(default = "default_priority_weight")]
+    pub priority_weight: f64,
     pub updated_at: DateTime<Utc>,
 }
 
 impl NodeInfo {
-    /// Score for routing preference: higher is better.
-    /// Prefers idle discrete GPUs with more free VRAM (e.g., 4090 > 3090 > M4 Pro).
+    /// Dynamic routing score: higher is better.
+    /// Ranks IDLE nodes by free VRAM, vendor multiplier, and configurable `priority_weight`
+    /// (zero hardcoded GPU model names).
     pub fn routing_score(&self) -> f64 {
         if self.status != NodeStatus::Idle {
             return -1.0;
@@ -63,22 +66,16 @@ impl NodeInfo {
                     "apple" => 1.0,
                     _ => 0.5,
                 };
-                let model_bonus = if g.name.contains("4090") || g.name.contains("5090") {
-                    15.0
-                } else if g.name.contains("3090") || g.name.contains("4080") {
-                    8.0
-                } else {
-                    0.0
-                };
-                g.free_vram_gb * vendor_bonus + model_bonus
+                g.free_vram_gb * vendor_bonus
             })
             .fold(0.0_f64, f64::max);
 
-        if max_vram > 0.0 {
+        let base = if max_vram > 0.0 {
             max_vram
         } else {
             self.free_ram_gb * 0.5
-        }
+        };
+        base * self.priority_weight.max(0.0)
     }
 }
 
@@ -110,6 +107,9 @@ pub struct NodeSection {
     pub mesh_token: String,
     #[serde(default)]
     pub static_peers: Vec<String>,
+    /// Optional routing multiplier for this node (e.g., 1.5 for a faster desktop GPU, 0.8 for a laptop).
+    #[serde(default = "default_priority_weight")]
+    pub priority_weight: f64,
 }
 
 impl Default for NodeSection {
@@ -120,6 +120,7 @@ impl Default for NodeSection {
             enable_mdns: true,
             mesh_token: default_mesh_token(),
             static_peers: Vec::new(),
+            priority_weight: default_priority_weight(),
         }
     }
 }
@@ -374,17 +375,20 @@ fn default_trace_ttl() -> u64 {
 fn default_model_cache_gb() -> f64 {
     40.0
 }
+fn default_priority_weight() -> f64 {
+    1.0
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn routing_score_prefers_idle_4090_over_busy_3090_and_mac() {
+    fn routing_score_respects_idle_vram_and_configurable_priority() {
         let now = Utc::now();
-        let node_4090 = NodeInfo {
+        let node_desktop_fast = NodeInfo {
             node_id: "1".into(),
-            name: "win-4090".into(),
+            name: "desktop-gpu-a".into(),
             os: "windows".into(),
             arch: "x86_64".into(),
             endpoint: "http://192.168.50.10:7777".into(),
@@ -395,7 +399,7 @@ mod tests {
             total_ram_gb: 64.0,
             free_ram_gb: 48.0,
             gpus: vec![GpuDevice {
-                name: "NVIDIA GeForce RTX 4090".into(),
+                name: "Discrete CUDA GPU".into(),
                 vendor: "nvidia".into(),
                 total_vram_gb: 24.0,
                 free_vram_gb: 22.5,
@@ -405,16 +409,17 @@ mod tests {
             }],
             capabilities: vec!["coder-fast".into()],
             cli_adapters: vec![],
+            priority_weight: 1.5,
             updated_at: now,
         };
-        let node_3090_gaming = NodeInfo {
+        let node_busy = NodeInfo {
             status: NodeStatus::Busy,
             status_reason: Some("GPU utilization 88% (external workload)".into()),
-            ..node_4090.clone()
+            ..node_desktop_fast.clone()
         };
-        let node_mac = NodeInfo {
+        let node_laptop = NodeInfo {
             node_id: "3".into(),
-            name: "mac-m4-pro".into(),
+            name: "laptop-apple".into(),
             os: "macos".into(),
             arch: "aarch64".into(),
             endpoint: "http://192.168.50.187:7777".into(),
@@ -425,7 +430,7 @@ mod tests {
             total_ram_gb: 48.0,
             free_ram_gb: 32.0,
             gpus: vec![GpuDevice {
-                name: "Apple M4 Pro (Unified Memory)".into(),
+                name: "Apple Silicon (Unified Memory)".into(),
                 vendor: "apple".into(),
                 total_vram_gb: 36.0,
                 free_vram_gb: 26.0,
@@ -435,10 +440,11 @@ mod tests {
             }],
             capabilities: vec!["coder-fast".into()],
             cli_adapters: vec!["claude".into(), "agy".into()],
+            priority_weight: 1.0,
             updated_at: now,
         };
 
-        assert!(node_4090.routing_score() > node_mac.routing_score());
-        assert!(node_3090_gaming.routing_score() < 0.0);
+        assert!(node_desktop_fast.routing_score() > node_laptop.routing_score());
+        assert!(node_busy.routing_score() < 0.0);
     }
 }

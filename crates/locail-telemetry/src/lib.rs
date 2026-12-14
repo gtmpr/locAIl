@@ -131,6 +131,7 @@ pub fn sample_local_node(node_id: &str, config: &MeshConfig, llm_reachable: bool
         gpus,
         capabilities: config.llm.capabilities.clone(),
         cli_adapters,
+        priority_weight: config.node.priority_weight,
         updated_at: Utc::now(),
     }
 }
@@ -318,6 +319,15 @@ fn detect_gpus(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(amd_gpus) = detect_amd_rocm(busy_util_threshold, min_free_vram_gb) {
+            if !amd_gpus.is_empty() {
+                return amd_gpus;
+            }
+        }
+    }
+
     #[cfg(target_os = "macos")]
     {
         let chip = detect_apple_chip_name().unwrap_or_else(|| "Apple Silicon".to_string());
@@ -417,6 +427,77 @@ fn detect_nvidia_nvml(busy_util_threshold: u32, min_free_vram_gb: f64) -> Option
                 busy_reason,
             });
         }
+    }
+    Some(devices)
+}
+
+#[cfg(target_os = "linux")]
+fn detect_amd_rocm(busy_util_threshold: u32, min_free_vram_gb: f64) -> Option<Vec<GpuDevice>> {
+    let out = std::process::Command::new("rocm-smi")
+        .args(["--showproductname", "--showmeminfo", "vram", "--showuse", "--json"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let map = parsed.as_object()?;
+    let mut devices = Vec::new();
+
+    for (card_key, card) in map {
+        let name = card
+            .get("Card Series")
+            .or_else(|| card.get("Card model"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(card_key)
+            .to_string();
+        let total_bytes = card
+            .get("VRAM Total Memory (B)")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let used_bytes = card
+            .get("VRAM Total Used Memory (B)")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let util_pct = card
+            .get("GPU use (%)")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+
+        let total_gb = bytes_to_gb(total_bytes);
+        let free_gb = bytes_to_gb(total_bytes.saturating_sub(used_bytes));
+        let (external_busy, busy_reason) = if util_pct >= busy_util_threshold {
+            (
+                true,
+                Some(format!(
+                    "AMD GPU utilization {}% >= {}% (active workload)",
+                    util_pct, busy_util_threshold
+                )),
+            )
+        } else if free_gb < min_free_vram_gb {
+            (
+                true,
+                Some(format!(
+                    "Free VRAM {:.1} GB < {:.1} GB threshold",
+                    free_gb, min_free_vram_gb
+                )),
+            )
+        } else {
+            (false, None)
+        };
+
+        devices.push(GpuDevice {
+            name,
+            vendor: "amd".to_string(),
+            total_vram_gb: total_gb,
+            free_vram_gb: free_gb,
+            utilization_pct: util_pct,
+            external_busy,
+            busy_reason,
+        });
     }
     Some(devices)
 }

@@ -8,6 +8,8 @@ listen_addr = "0.0.0.0:7777"
 enable_mdns = true
 # Shared secret token for trusted peer sync & remote execution (set identical value on trusted nodes)
 mesh_token = "change-me-on-your-trusted-lan"
+# Routing priority multiplier for this node (e.g., 1.5 for your fastest desktop GPU, 1.0 default)
+priority_weight = 1.0
 
 # Optional static/Tailscale peers (in addition to automatic mDNS LAN discovery)
 static_peers = [
