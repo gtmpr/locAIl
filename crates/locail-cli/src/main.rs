@@ -1,7 +1,7 @@
 use locail_core::{MeshConfig, NodeInfo, StorageZones};
 use locail_mcp::run_stdio_mcp;
 use locail_router::supervisor::LlmSupervisor;
-use locail_router::{build_router, AppState};
+use locail_router::{build_router, spawn_busy_eviction_watcher, AppState};
 use locail_sandbox::{
     gc_audit, gc_sweep, run_ephemeral, run_ephemeral_test, EphemeralRunRequest,
     EphemeralTestRequest, TestTarget,
@@ -141,11 +141,22 @@ async fn main() -> Result<()> {
             let registry = PeerRegistry::new(&config);
             spawn_background_loops(registry.clone(), config.clone());
 
+            let supervisor = LlmSupervisor::new();
+            spawn_busy_eviction_watcher(
+                registry.clone(),
+                supervisor.clone(),
+                config.telemetry.auto_evict_llm_on_busy,
+                config.telemetry.poll_interval_secs,
+            );
+
             let state = AppState {
                 config: Arc::new(config.clone()),
                 registry,
                 zones,
-                supervisor: LlmSupervisor::new(),
+                supervisor,
+                allowed_folders: Arc::new(tokio::sync::RwLock::new(
+                    config.storage.allowed_folders.clone(),
+                )),
                 http: reqwest::Client::new(),
             };
             let app = build_router(state);

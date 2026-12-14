@@ -133,6 +133,9 @@ pub struct TelemetrySection {
     pub busy_gpu_util_threshold_pct: u32,
     #[serde(default = "default_min_vram")]
     pub min_free_vram_gb: f64,
+    /// Automatically stop supervised llama-server / rpc-server when external gaming/work makes this node BUSY.
+    #[serde(default = "default_true")]
+    pub auto_evict_llm_on_busy: bool,
 }
 
 impl Default for TelemetrySection {
@@ -141,6 +144,7 @@ impl Default for TelemetrySection {
             poll_interval_secs: default_poll_secs(),
             busy_gpu_util_threshold_pct: default_busy_util(),
             min_free_vram_gb: default_min_vram(),
+            auto_evict_llm_on_busy: true,
         }
     }
 }

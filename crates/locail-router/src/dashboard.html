@@ -3,17 +3,18 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>locAIl — Symmetric Compute Control Plane (v0.2)</title>
+  <title>locAIl — Symmetric Compute Control Plane (v0.3)</title>
   <style>
     :root { --bg: #0d1117; --card: #161b22; --border: #30363d; --text: #e6edf3; --muted: #8b949e; --green: #3fb950; --amber: #d29922; --red: #f85149; --blue: #58a6ff; }
     * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-    body { margin: 0; padding: 24px; background: var(--bg); color: var(--text); }
-    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px; }
+    body { margin: 0; padding: 24px; background: var(--bg); color: var(--text); max-width: 1280px; margin-inline: auto; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px; flex-wrap: wrap; gap: 12px; }
     h1 { margin: 0; font-size: 20px; }
     .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; margin-bottom: 24px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; margin-bottom: 20px; }
+    .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
-    .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
     .badge { padding: 3px 9px; border-radius: 99px; font-size: 11px; font-weight: 600; }
     .IDLE { background: rgba(63,185,80,.15); color: var(--green); }
     .BUSY { background: rgba(210,153,34,.15); color: var(--amber); }
@@ -21,17 +22,20 @@
     .bar { height: 8px; background: #21262d; border-radius: 4px; overflow: hidden; margin: 6px 0 10px; }
     .bar > div { height: 100%; background: var(--blue); }
     .meta { font-size: 12px; color: var(--muted); line-height: 1.5; }
-    button { background: #21262d; color: var(--text); border: 1px solid var(--border); padding: 8px 14px; border-radius: 6px; cursor: pointer; font-size: 13px; }
+    button { background: #21262d; color: var(--text); border: 1px solid var(--border); padding: 7px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; }
     button:hover { border-color: var(--blue); }
-    input { background: #010409; color: var(--text); border: 1px solid var(--border); padding: 7px 10px; border-radius: 6px; font-size: 13px; min-width: 260px; }
-    .section-title { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 20px 0 10px; }
+    input, select, textarea { background: #010409; color: var(--text); border: 1px solid var(--border); padding: 7px 10px; border-radius: 6px; font-size: 13px; }
+    textarea { width: 100%; min-height: 68px; resize: vertical; }
+    pre { background: #010409; border: 1px solid var(--border); padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12px; max-height: 260px; white-space: pre-wrap; }
+    .section-title { font-size: 12px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); margin: 18px 0 8px; font-weight: 600; }
+    .pill { display: inline-flex; align-items: center; gap: 8px; background: #010409; border: 1px solid var(--border); padding: 4px 10px; border-radius: 6px; font-size: 12px; margin: 4px 6px 4px 0; }
   </style>
 </head>
 <body>
   <header>
     <div>
-      <h1>locAIl Control Plane <span class="badge IDLE">v0.2</span></h1>
-      <div class="sub">Symmetric P2P GPU Mesh · OpenAI Router (<code>/v1</code>) · RPC Pool · Zero-Clutter Sandboxes</div>
+      <h1>locAIl Control Plane <span class="badge IDLE">v0.3</span></h1>
+      <div class="sub">Symmetric P2P GPU Mesh · Gaming Auto-Evict · OpenAI Router (<code>/v1</code>) · Zero-Clutter Sandboxes</div>
     </div>
     <div style="display:flex; gap:8px;">
       <button onclick="refresh()">Refresh</button>
@@ -42,25 +46,83 @@
   <div class="section-title">Discovered Compute Nodes</div>
   <div id="nodes" class="grid">Loading...</div>
 
-  <div class="section-title">Local LLM &amp; ~96GB RPC Pool Supervisor</div>
+  <div class="section-title">Local LLM &amp; Pooled RPC Supervisor (Auto-Evicts VRAM When Node Becomes BUSY)</div>
   <div class="card">
     <div id="llm-status" class="meta" style="margin-bottom:10px">Loading...</div>
     <div class="row">
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
-        <input id="modelPath" placeholder="Path to local .gguf model" />
-        <input id="rpcPeers" placeholder="Optional RPC peers (ip:50052,...)" />
+        <input id="modelPath" style="min-width:240px" placeholder="Path to local .gguf model" />
+        <input id="rpcPeers" style="min-width:220px" placeholder="Optional RPC peers (ip:50052,...)" />
         <button onclick="startLlm()">Start llama-server</button>
         <button onclick="stopLlm()">Stop llama-server</button>
       </div>
       <div style="display:flex; gap:8px;">
-        <button onclick="toggleRpc(true)">Join RPC Pool (Start Worker)</button>
+        <button onclick="toggleRpc(true)">Join RPC Pool</button>
         <button onclick="toggleRpc(false)">Leave RPC Pool</button>
       </div>
     </div>
   </div>
 
-  <div class="section-title">Zero-Clutter Storage (Zone 1 Code/Data Always Protected)</div>
-  <div id="gc" class="card">Loading...</div>
+  <div class="two-col">
+    <div>
+      <div class="section-title">Ephemeral GPU Job &amp; Test Runner (Delete After Use)</div>
+      <div class="card">
+        <div class="row">
+          <select id="runMode">
+            <option value="remote">Dispatch to Best IDLE GPU Peer</option>
+            <option value="cli">Test Preset: CLI Suite</option>
+            <option value="web-playwright">Test Preset: Web (Playwright)</option>
+            <option value="desktop-gui">Test Preset: Desktop GUI</option>
+            <option value="mobile-android">Test Preset: Mobile Android</option>
+            <option value="mobile-ios">Test Preset: Mobile iOS</option>
+          </select>
+          <input id="runWorkspace" style="flex:1" placeholder="Optional Zone 1 workspace path" />
+        </div>
+        <div class="row">
+          <input id="runCmd" style="flex:1" placeholder="Command (e.g. python3 -c 'print(1+1)')" />
+          <button onclick="runEphemeralJob()">Run Ephemeral</button>
+        </div>
+        <pre id="runOut">Output will appear here (Zone 3 sandbox auto-deleted on exit).</pre>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-title">Quick Router / Subscription CLI Playground</div>
+      <div class="card">
+        <div class="row">
+          <select id="chatModel">
+            <option value="coder-fast">Local GPU: coder-fast</option>
+            <option value="claude">Subscription CLI: claude -p</option>
+            <option value="agy">Subscription CLI: agy -p</option>
+          </select>
+          <button onclick="sendChat()">Send Prompt</button>
+        </div>
+        <textarea id="chatPrompt" placeholder="Ask local GPU, Claude Code, or Antigravity..."></textarea>
+        <pre id="chatOut">Response will appear here.</pre>
+      </div>
+    </div>
+  </div>
+
+  <div class="two-col">
+    <div>
+      <div class="section-title">Granted Zone 1 Folders (P2P Sync &amp; Agent Access)</div>
+      <div class="card">
+        <div class="row">
+          <input id="folderInput" style="flex:1" placeholder="/path/to/project" />
+          <button onclick="addFolder()">Grant Folder</button>
+        </div>
+        <div id="folders" class="meta">None granted yet.</div>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-title">Zero-Clutter Storage &amp; Saved Failure Traces</div>
+      <div class="card">
+        <div id="gc" class="meta">Loading...</div>
+        <div id="traces" style="margin-top:10px"></div>
+      </div>
+    </div>
+  </div>
 
   <script>
     function fmtBytes(b) {
@@ -70,12 +132,12 @@
       return (b/1073741824).toFixed(2) + " GB";
     }
     async function refresh() {
-      const [peersRes, gcRes, llmRes] = await Promise.all([
-        fetch('/api/peers'), fetch('/api/gc'), fetch('/api/llm/status')
+      const [peersRes, gcRes, llmRes, foldersRes, tracesRes] = await Promise.all([
+        fetch('/api/peers'), fetch('/api/gc'), fetch('/api/llm/status'), fetch('/api/folders'), fetch('/api/traces')
       ]);
-      const peers = await peersRes.json();
-      const gc = await gcRes.json();
-      const llm = await llmRes.json();
+      const [peers, gc, llm, foldersData, tracesData] = await Promise.all([
+        peersRes.json(), gcRes.json(), llmRes.json(), foldersRes.json(), tracesRes.json()
+      ]);
 
       document.getElementById('nodes').innerHTML = peers.map(n => {
         const gpus = (n.gpus || []).map(g => {
@@ -86,24 +148,31 @@
         }).join('');
         return `<div class="card" style="margin-bottom:0">
           <div class="row"><strong>${n.name}</strong><span class="badge ${n.status}">${n.status}</span></div>
-          <div class="meta">${n.os}/${n.arch} · ${n.endpoint}</div>
+          <div class="meta">${n.os}/${n.arch} · weight=${(n.priority_weight||1).toFixed(1)} · ${n.endpoint}</div>
           ${n.status_reason ? `<div class="meta" style="color:var(--amber)">Reason: ${n.status_reason}</div>` : ''}
-          <div style="margin-top:10px">${gpus}</div>
-          <div class="meta">LLM: ${n.llm_reachable ? 'Ready (' + (n.llm_endpoint||'') + ')' : 'Not running'} · CLIs: ${(n.cli_adapters||[]).join(', ') || 'none'}</div>
+          <div style="margin-top:8px">${gpus}</div>
+          <div class="meta">LLM: ${n.llm_reachable ? 'Ready' : 'Stopped'} · CLIs: ${(n.cli_adapters||[]).join(', ') || 'none'}</div>
         </div>`;
       }).join('');
 
       document.getElementById('llm-status').innerHTML =
-        `<b>llama-server:</b> ${llm.llm_running ? 'RUNNING (pid ' + llm.llm_pid + ', model ' + llm.llm_model + ')' : 'Stopped'} &nbsp;|&nbsp; ` +
-        `<b>RPC Worker (Pooled Mode):</b> ${llm.rpc_worker_running ? 'RUNNING on :' + llm.rpc_worker_port : 'Stopped'}`;
+        `<b>llama-server:</b> ${llm.llm_running ? 'RUNNING (pid ' + llm.llm_pid + ', ' + llm.llm_model + ')' : 'Stopped'} &nbsp;|&nbsp; ` +
+        `<b>RPC Worker:</b> ${llm.rpc_worker_running ? 'RUNNING on :' + llm.rpc_worker_port : 'Stopped'}`;
 
-      document.getElementById('gc').innerHTML = `
-        <div class="row">
-          <div><strong>Zone 3 Sandboxes:</strong> ${gc.sandboxes_count} (${fmtBytes(gc.sandboxes_bytes)})</div>
-          <div><strong>Zone 3 Traces:</strong> ${gc.traces_count} (${fmtBytes(gc.traces_bytes)})</div>
-          <div><strong>Zone 4 Model Cache:</strong> ${gc.models_count} (${fmtBytes(gc.models_bytes)})</div>
-          <span class="badge IDLE">Zone 1 Protected</span>
-        </div>`;
+      const fl = foldersData.folders || [];
+      document.getElementById('folders').innerHTML = fl.length
+        ? fl.map(p => `<span class="pill">${p} <button style="padding:2px 6px;font-size:11px" onclick="removeFolder('${p.replace(/'/g, "\\'")}')">x</button></span>`).join('')
+        : 'No folders granted yet.';
+
+      document.getElementById('gc').innerHTML =
+        `<b>Zone 3 Sandboxes:</b> ${gc.sandboxes_count} (${fmtBytes(gc.sandboxes_bytes)}) · ` +
+        `<b>Traces:</b> ${gc.traces_count} (${fmtBytes(gc.traces_bytes)}) · ` +
+        `<b>Zone 4 Models:</b> ${gc.models_count} (${fmtBytes(gc.models_bytes)}) · <span class="badge IDLE">Zone 1 Protected</span>`;
+
+      const tr = tracesData.traces || [];
+      document.getElementById('traces').innerHTML = tr.length
+        ? tr.map(t => `<details style="margin-top:6px"><summary class="meta">${t.name}</summary><pre>${t.preview}</pre></details>`).join('')
+        : '<div class="meta">No failed test traces stored.</div>';
     }
     async function startLlm() {
       const model_path = document.getElementById('modelPath').value.trim();
@@ -115,6 +184,46 @@
     }
     async function stopLlm() { await fetch('/api/llm/stop', { method: 'POST' }); await refresh(); }
     async function toggleRpc(start) { await fetch(start ? '/api/rpc/start' : '/api/rpc/stop', { method: 'POST' }); await refresh(); }
+    async function addFolder() {
+      const path = document.getElementById('folderInput').value.trim();
+      if (!path) return;
+      const r = await fetch('/api/folders', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ path }) });
+      if (!r.ok) alert(await r.text());
+      document.getElementById('folderInput').value = '';
+      await refresh();
+    }
+    async function removeFolder(path) {
+      await fetch('/api/folders/remove', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ path }) });
+      await refresh();
+    }
+    async function runEphemeralJob() {
+      const mode = document.getElementById('runMode').value;
+      const cmdStr = document.getElementById('runCmd').value.trim();
+      if (!cmdStr) return;
+      const ws = document.getElementById('runWorkspace').value.trim() || null;
+      const out = document.getElementById('runOut');
+      out.textContent = 'Running in ephemeral Zone 3 sandbox...';
+      const command = ['sh', '-c', cmdStr];
+      const url = mode === 'remote' ? '/api/dispatch/exec' : '/api/test';
+      const body = mode === 'remote'
+        ? { command, workspace: ws, prefer_remote_gpu: true }
+        : { target: mode, command, workspace: ws };
+      const r = await fetch(url, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+      out.textContent = JSON.stringify(await r.json(), null, 2);
+      await refresh();
+    }
+    async function sendChat() {
+      const model = document.getElementById('chatModel').value;
+      const content = document.getElementById('chatPrompt').value.trim();
+      if (!content) return;
+      const out = document.getElementById('chatOut');
+      out.textContent = 'Routing to ' + model + '...';
+      const r = await fetch('/v1/chat/completions', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ model, messages: [{ role: 'user', content }] })
+      });
+      out.textContent = r.ok ? JSON.stringify(await r.json(), null, 2) : await r.text();
+    }
     async function sweepGc() {
       await fetch('/api/gc/sweep', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ sweep_models: false }) });
       await refresh();

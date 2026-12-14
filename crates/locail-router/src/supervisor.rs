@@ -166,4 +166,17 @@ impl LlmSupervisor {
             info!("Stopped supervised rpc-server worker");
         }
     }
+
+    /// Immediately releases all VRAM held by supervised llama-server and rpc-server workers.
+    pub async fn evict_all_vram(&self) -> bool {
+        let had_llm = self.llm.lock().await.is_some();
+        let had_rpc = self.rpc.lock().await.is_some();
+        if had_llm {
+            self.stop_llm().await;
+        }
+        if had_rpc {
+            self.stop_rpc_worker().await;
+        }
+        had_llm || had_rpc
+    }
 }

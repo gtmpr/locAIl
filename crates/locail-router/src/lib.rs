@@ -1,6 +1,6 @@
 pub mod supervisor;
 
-use locail_core::{MeshConfig, NodeInfo, StorageZones};
+use locail_core::{MeshConfig, NodeInfo, NodeStatus, StorageZones};
 use locail_sandbox::{
     gc_audit, gc_sweep, run_ephemeral, run_ephemeral_test, EphemeralRunRequest,
     EphemeralTestRequest,
@@ -18,8 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use supervisor::{LlmSupervisor, StartLlmRequest};
 use tokio::process::Command;
+use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 
@@ -31,7 +33,41 @@ pub struct AppState {
     pub registry: PeerRegistry,
     pub zones: StorageZones,
     pub supervisor: LlmSupervisor,
+    pub allowed_folders: Arc<RwLock<Vec<PathBuf>>>,
     pub http: reqwest::Client,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FolderMutationRequest {
+    pub path: String,
+}
+
+/// Spawns a background watcher that automatically stops supervised `llama-server` / `rpc-server`
+/// when this node transitions to `BUSY` (e.g., launching a game on a 3090/4090 desktop).
+pub fn spawn_busy_eviction_watcher(
+    registry: PeerRegistry,
+    supervisor: LlmSupervisor,
+    enabled: bool,
+    poll_secs: u64,
+) {
+    if !enabled {
+        return;
+    }
+    tokio::spawn(async move {
+        let interval = Duration::from_secs(poll_secs.max(2));
+        loop {
+            let local = registry.local.read().await.clone();
+            if local.status == NodeStatus::Busy {
+                if supervisor.evict_all_vram().await {
+                    warn!(
+                        "Auto-evicted supervised LLM/RPC workers because node became BUSY ({})",
+                        local.status_reason.unwrap_or_default()
+                    );
+                }
+            }
+            tokio::time::sleep(interval).await;
+        }
+    });
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +110,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/peers", get(all_peers))
         .route("/api/gc", get(get_gc_audit))
         .route("/api/gc/sweep", post(post_gc_sweep))
+        .route("/api/folders", get(get_allowed_folders).post(post_add_folder))
+        .route("/api/folders/remove", post(post_remove_folder))
+        .route("/api/traces", get(get_failure_traces))
         .route("/api/exec", post(post_ephemeral_exec))
         .route("/api/dispatch/exec", post(post_dispatch_exec))
         .route("/api/test", post(post_ephemeral_test))
@@ -350,17 +389,85 @@ async fn get_model_blob(
         .unwrap())
 }
 
-fn resolve_allowed_folder(config: &MeshConfig, name: &str) -> Result<PathBuf, (StatusCode, String)> {
-    config
-        .storage
+async fn get_allowed_folders(State(state): State<AppState>) -> Json<Value> {
+    let folders: Vec<String> = state
         .allowed_folders
+        .read()
+        .await
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    Json(json!({ "folders": folders }))
+}
+
+async fn post_add_folder(
+    State(state): State<AppState>,
+    Json(req): Json<FolderMutationRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let path = PathBuf::from(req.path.trim());
+    if !path.exists() || !path.is_dir() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Folder does not exist or is not a directory: {}", path.display()),
+        ));
+    }
+    let mut guard = state.allowed_folders.write().await;
+    if !guard.contains(&path) {
+        guard.push(path);
+    }
+    let folders: Vec<String> = guard.iter().map(|p| p.display().to_string()).collect();
+    Ok(Json(json!({ "folders": folders })))
+}
+
+async fn post_remove_folder(
+    State(state): State<AppState>,
+    Json(req): Json<FolderMutationRequest>,
+) -> Json<Value> {
+    let target = PathBuf::from(req.path.trim());
+    let mut guard = state.allowed_folders.write().await;
+    guard.retain(|p| p != &target);
+    let folders: Vec<String> = guard.iter().map(|p| p.display().to_string()).collect();
+    Json(json!({ "folders": folders }))
+}
+
+async fn get_failure_traces(State(state): State<AppState>) -> Json<Value> {
+    let mut traces = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&state.zones.traces_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("trace")
+                    .to_string();
+                let preview = std::fs::read_to_string(&path)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(1200)
+                    .collect::<String>();
+                traces.push(json!({ "name": name, "path": path.display().to_string(), "preview": preview }));
+            }
+        }
+    }
+    Json(json!({ "traces": traces }))
+}
+
+async fn resolve_allowed_folder(
+    state: &AppState,
+    name: &str,
+) -> Result<PathBuf, (StatusCode, String)> {
+    state
+        .allowed_folders
+        .read()
+        .await
         .iter()
         .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(name))
         .cloned()
         .ok_or_else(|| {
             (
                 StatusCode::FORBIDDEN,
-                format!("Folder '{}' is not in storage.allowed_folders", name),
+                format!("Folder '{}' is not in allowed_folders", name),
             )
         })
 }
@@ -371,7 +478,7 @@ async fn get_folder_manifest(
     Path(name): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     verify_mesh_token(&state.config, &headers)?;
-    let root = resolve_allowed_folder(&state.config, &name)?;
+    let root = resolve_allowed_folder(&state, &name).await?;
     let manifest = build_folder_manifest(&root)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::to_value(manifest).unwrap_or_default()))
@@ -383,7 +490,7 @@ async fn get_folder_blob(
     Path((name, hash)): Path<(String, String)>,
 ) -> Result<Response, (StatusCode, String)> {
     verify_mesh_token(&state.config, &headers)?;
-    let root = resolve_allowed_folder(&state.config, &name)?;
+    let root = resolve_allowed_folder(&state, &name).await?;
     let manifest = build_folder_manifest(&root)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let entry = manifest

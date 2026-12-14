@@ -1,10 +1,17 @@
-name: CI & Cross-Platform Release Artifacts
+name: CI & Cross-Platform Releases
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
 
 jobs:
   test-and-package:
@@ -22,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
 
       - name: Run unit tests
         run: cargo test --workspace
@@ -33,8 +41,8 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           mkdir -p dist stage
-          cp target/release/locail config.example.toml .locailignore README.md stage/
-          hdiutil create -volname "locail" -srcfolder stage -ov -format UDZO dist/locail-macos-arm64.dmg
+          cp target/release/locail config.example.toml .locailignore README.md LICENSE stage/
+          hdiutil create -volname "locAIl" -srcfolder stage -ov -format UDZO dist/locail-macos-arm64.dmg
           rm -rf stage
 
       - name: Package Windows EXE
@@ -55,3 +63,17 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: dist/${{ matrix.artifact_name }}
+
+  github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test-and-package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*
