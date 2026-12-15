@@ -25,8 +25,9 @@ struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
+    /// Subcommand to run (defaults to starting the daemon and opening the dashboard when double-clicked)
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -110,12 +111,44 @@ enum SyncAction {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
     let cli = Cli::parse();
+    let interactive_double_click = cli.command.is_none();
+
+    if let Err(err) = run_cli(cli, interactive_double_click).await {
+        eprintln!("\n[locAIl error] {:#}", err);
+        if interactive_double_click {
+            eprintln!("\nPress Enter to exit...");
+            let mut buf = String::new();
+            let _ = std::io::stdin().read_line(&mut buf);
+        }
+        std::process::exit(1);
+    }
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
     let config = MeshConfig::load_or_default(cli.config.as_deref())?;
     let zones = StorageZones::resolve();
+    let command = cli.command.unwrap_or(Commands::Up);
 
-    match cli.command {
+    match command {
         Commands::Init => {
             let dest = PathBuf::from("locail.local.toml");
             if dest.exists() {
@@ -130,6 +163,15 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Up => {
+            if auto_open_dashboard {
+                let dest = PathBuf::from("locail.local.toml");
+                if !dest.exists() {
+                    if let Ok(rendered) = toml::to_string_pretty(&MeshConfig::default()) {
+                        let _ = std::fs::write(&dest, rendered);
+                    }
+                }
+            }
+
             tracing_subscriber::fmt()
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
@@ -161,11 +203,21 @@ async fn main() -> Result<()> {
             };
             let app = build_router(state);
             let listener = tokio::net::TcpListener::bind(&config.node.listen_addr).await?;
+            let dashboard_url = format!("http://127.0.0.1:{}", config.listen_port());
             info!(
-                "locAIl v{} symmetric daemon listening on http://{} (dashboard + /v1 OpenAI router + RPC pool)",
+                "locAIl v{} symmetric daemon listening on http://{} (dashboard: {})",
                 env!("CARGO_PKG_VERSION"),
-                config.node.listen_addr
+                config.node.listen_addr,
+                dashboard_url
             );
+            println!("locAIl v{} is running!", env!("CARGO_PKG_VERSION"));
+            println!("Dashboard: {}", dashboard_url);
+            println!("Press Ctrl+C to stop.");
+
+            if auto_open_dashboard {
+                open_in_browser(&dashboard_url);
+            }
+
             axum::serve(listener, app).await?;
         }
         Commands::Status => {
