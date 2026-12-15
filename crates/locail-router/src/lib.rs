@@ -27,7 +27,9 @@ use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
 use tracing::{info, warn};
 
-const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+const STUDIO_HTML: &str = include_str!("../../../apps/studio-ui/index.html");
+const STUDIO_CSS: &str = include_str!("../../../apps/studio-ui/styles.css");
+const STUDIO_JS: &str = include_str!("../../../apps/studio-ui/app.js");
 
 #[derive(Clone)]
 pub struct AppState {
@@ -143,16 +145,32 @@ pub struct WorktreeDiffRequest {
     pub workspace: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct WorkspaceTreeQuery {
+    pub workspace: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WorkspaceFileQuery {
+    pub workspace: String,
+    pub rel: String,
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(serve_dashboard))
+        .route("/assets/styles.css", get(serve_css))
+        .route("/assets/app.js", get(serve_js))
         .route("/health", get(health))
+        .route("/api/engine/status", get(get_engine_status))
         .route("/api/status", get(local_status))
         .route("/api/peers", get(all_peers))
         .route("/api/gc", get(get_gc_audit))
         .route("/api/gc/sweep", post(post_gc_sweep))
         .route("/api/folders", get(get_allowed_folders).post(post_add_folder))
         .route("/api/folders/remove", post(post_remove_folder))
+        .route("/api/workspace/tree", get(get_workspace_tree))
+        .route("/api/workspace/file", get(get_workspace_file))
         .route("/api/traces", get(get_failure_traces))
         .route("/api/exec", post(post_ephemeral_exec))
         .route("/api/dispatch/exec", post(post_dispatch_exec))
@@ -183,7 +201,109 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn serve_dashboard() -> Html<&'static str> {
-    Html(DASHBOARD_HTML)
+    Html(STUDIO_HTML)
+}
+
+async fn serve_css() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        STUDIO_CSS,
+    )
+}
+
+async fn serve_js() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        STUDIO_JS,
+    )
+}
+
+async fn get_engine_status(State(state): State<AppState>) -> Json<Value> {
+    let probe = if cfg!(target_os = "windows") {
+        "where"
+    } else {
+        "which"
+    };
+    let llama_ok = std::process::Command::new(probe)
+        .arg(&state.config.llm.llama_server_bin)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let rpc_ok = std::process::Command::new(probe)
+        .arg(&state.config.llm.rpc_server_bin)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let exe_path = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "locail".to_string());
+
+    Json(json!({
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "version": env!("CARGO_PKG_VERSION"),
+        "llama_server_installed": llama_ok,
+        "rpc_server_installed": rpc_ok,
+        "llama_server_bin": state.config.llm.llama_server_bin,
+        "rpc_server_bin": state.config.llm.rpc_server_bin,
+        "exe_path": exe_path,
+        "openai_base_url": format!("http://127.0.0.1:{}/v1", state.config.listen_port())
+    }))
+}
+
+async fn get_workspace_tree(
+    State(state): State<AppState>,
+    Query(q): Query<WorkspaceTreeQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let root = PathBuf::from(q.workspace.trim());
+    let allowed = state.allowed_folders.read().await;
+    if !allowed.iter().any(|p| p == &root) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Workspace must be in Granted Zone 1 Folders".into(),
+        ));
+    }
+    let manifest = build_folder_manifest(&root)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let files: Vec<Value> = manifest
+        .files
+        .into_iter()
+        .take(300)
+        .map(|f| json!({ "path": f.relative_path, "size": f.size_bytes }))
+        .collect();
+    Ok(Json(json!({
+        "workspace": root.display().to_string(),
+        "files": files
+    })))
+}
+
+async fn get_workspace_file(
+    State(state): State<AppState>,
+    Query(q): Query<WorkspaceFileQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let root = PathBuf::from(q.workspace.trim());
+    let allowed = state.allowed_folders.read().await;
+    if !allowed.iter().any(|p| p == &root) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Workspace must be in Granted Zone 1 Folders".into(),
+        ));
+    }
+    if q.rel.contains("..") {
+        return Err((StatusCode::BAD_REQUEST, "Invalid relative path".into()));
+    }
+    let target = root.join(&q.rel);
+    let content = tokio::fs::read_to_string(&target)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let truncated: String = content.chars().take(24000).collect();
+    Ok(Json(json!({
+        "path": q.rel,
+        "content": truncated
+    })))
 }
 
 async fn health() -> impl IntoResponse {

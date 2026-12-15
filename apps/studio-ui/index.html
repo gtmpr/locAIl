@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>locAIl Studio — Local Multi-GPU AI Workspace</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- LEFT NAVIGATION RAIL (Unsloth Studio inspired) -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">L</div>
+        <div>
+          <div class="brand-name">locAIl Studio</div>
+          <div class="brand-sub" id="appVersion">v0.6.0 · MIT</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-view="chat" onclick="switchView('chat', this)">
+          <span class="nav-icon">💬</span><span>Chat &amp; Vibe Code</span>
+        </button>
+        <button class="nav-item" data-view="models" onclick="switchView('models', this)">
+          <span class="nav-icon">📦</span><span>Model Hub</span>
+        </button>
+        <button class="nav-item" data-view="mesh" onclick="switchView('mesh', this)">
+          <span class="nav-icon">⚡</span><span>Compute Mesh</span>
+        </button>
+        <button class="nav-item" data-view="sandboxes" onclick="switchView('sandboxes', this)">
+          <span class="nav-icon">🧪</span><span>Sandboxes &amp; Tests</span>
+        </button>
+        <button class="nav-item" data-view="storage" onclick="switchView('storage', this)">
+          <span class="nav-icon">🧹</span><span>Storage &amp; Connect</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="cluster-card">
+          <div class="cluster-card-head">
+            <span class="pulse-dot" id="clusterDot"></span>
+            <strong id="clusterHeadline">Scanning LAN...</strong>
+          </div>
+          <div class="cluster-card-meta" id="clusterMeta">0 GB idle VRAM</div>
+          <div class="cluster-card-meta" id="llmMiniStatus" style="margin-top:4px;">LLM: Stopped</div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- MAIN CONTENT AREA -->
+    <main class="workspace">
+      <!-- VIEW 1: CHAT & VIBE CODE -->
+      <section id="view-chat" class="view active">
+        <div class="topbar">
+          <div class="topbar-left">
+            <select id="chatModel" class="select-pill">
+              <option value="coder-fast">⚡ Local GPU: coder-fast</option>
+              <option value="reasoning-large">🧠 Local GPU: reasoning-large</option>
+              <option value="vision-gui">👁️ Local GPU: vision-gui</option>
+              <option value="claude">✦ Claude Code (claude -p)</option>
+              <option value="agy">✦ Antigravity (agy -p)</option>
+            </select>
+            <select id="chatWorkspace" class="select-pill" onchange="loadWorkspaceInspector()">
+              <option value="">No workspace attached</option>
+            </select>
+          </div>
+          <div class="topbar-right">
+            <button class="btn-ghost" onclick="toggleInspector()">Toggle Workspace Panel</button>
+            <button class="btn-ghost" onclick="clearChat()">New Chat</button>
+          </div>
+        </div>
+
+        <div class="chat-layout">
+          <div class="chat-main">
+            <div id="chatLog" class="chat-log">
+              <div class="empty-state">
+                <div class="empty-title">What are we building today?</div>
+                <div class="empty-sub">Route seamlessly across your idle local GPUs, pooled VRAM mode, or your local Claude Code &amp; Antigravity subscriptions.</div>
+                <div class="quick-prompts">
+                  <button class="chip" onclick="usePrompt('Write a fast Python script using DuckDB to profile a CSV file and print anomalies.')">Data analysis script</button>
+                  <button class="chip" onclick="usePrompt('Write a Playwright end-to-end test that checks login, navigation, and console errors.')">Playwright E2E test</button>
+                  <button class="chip" onclick="usePrompt('Review my attached file for bugs, edge cases, and performance improvements.')">Review attached file</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="composer-wrap">
+              <div id="attachedContextBar" class="attached-bar" style="display:none;"></div>
+              <div class="composer">
+                <textarea id="chatInput" placeholder="Message locAIl... (Cmd/Ctrl + Enter to send)" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter')sendMessage()"></textarea>
+                <button class="btn-primary send-btn" onclick="sendMessage()">Send</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- RIGHT WORKSPACE INSPECTOR (File tree + Code Preview + Git Diff) -->
+          <aside id="workspaceInspector" class="inspector">
+            <div class="inspector-tabs">
+              <button class="ins-tab active" onclick="switchInspectorTab('files', this)">Files</button>
+              <button class="ins-tab" onclick="switchInspectorTab('diff', this)">Git Diff</button>
+            </div>
+            <div id="ins-files" class="ins-pane active">
+              <div id="fileTree" class="file-tree">Select or grant a Zone 1 folder to browse files.</div>
+              <div id="filePreviewWrap" class="file-preview-wrap" style="display:none;">
+                <div class="row" style="margin-bottom:6px;">
+                  <strong id="filePreviewName" style="font-size:12px;"></strong>
+                  <button class="btn-sm btn-primary" onclick="attachCurrentFile()">Attach to Chat</button>
+                </div>
+                <pre id="filePreviewCode" class="code-box"></pre>
+              </div>
+            </div>
+            <div id="ins-diff" class="ins-pane">
+              <div class="row" style="margin-bottom:8px;">
+                <span class="meta">Live git status &amp; diff</span>
+                <button class="btn-sm" onclick="refreshInspectorDiff()">Refresh Diff</button>
+              </div>
+              <pre id="inspectorDiffOut" class="code-box">Select a granted workspace to inspect git diff.</pre>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- VIEW 2: MODEL HUB -->
+      <section id="view-models" class="view">
+        <div class="view-header">
+          <div>
+            <h2>Model Hub</h2>
+            <p class="meta">Search Hugging Face GGUF models with live hardware fit checks, download into Zone 4, or launch across your idle GPU pool.</p>
+          </div>
+          <div class="row" style="margin:0;">
+            <button class="btn-ghost" onclick="stopLlm()">Stop Local LLM</button>
+            <button class="btn-danger" onclick="stopPool()">Stop Entire LAN Pool</button>
+          </div>
+        </div>
+
+        <div id="engineBanner" class="banner" style="display:none;"></div>
+
+        <div class="two-col">
+          <div class="panel">
+            <div class="panel-title">Discover GGUF Models (Hugging Face)</div>
+            <div class="search-row">
+              <input id="hfQuery" placeholder="Search GGUF models (e.g. Qwen2.5-Coder, Gemma-3, DeepSeek)" value="Qwen2.5-Coder" onkeydown="if(event.key==='Enter')searchHf()" />
+              <button class="btn-primary" onclick="searchHf()">Search</button>
+            </div>
+            <div class="chips-row">
+              <button class="chip" onclick="quickHf('Qwen2.5-Coder-14B GGUF')">Coding 14B</button>
+              <button class="chip" onclick="quickHf('Qwen2.5-Coder-32B GGUF')">Coding 32B</button>
+              <button class="chip" onclick="quickHf('Qwen2.5-VL-7B GGUF')">Vision / GUI</button>
+              <button class="chip" onclick="quickHf('DeepSeek-R1-Distill GGUF')">Reasoning</button>
+              <button class="chip" onclick="quickHf('Gemma-3 GGUF')">Gemma 3</button>
+            </div>
+            <div id="hfDownloads"></div>
+            <div id="hfResults" class="meta">Click <b>Search</b> or pick a category chip to browse GGUF models with live fit badges.</div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">Local &amp; LAN Peer Library (Zone 4)</div>
+            <div id="peerModels" class="meta">Scanning LAN peers...</div>
+
+            <div class="divider"></div>
+            <div class="panel-title">Manual Launch (Local .gguf Path)</div>
+            <div class="search-row">
+              <input id="modelPath" placeholder="/path/to/model.gguf or C:\models\model.gguf" />
+            </div>
+            <div class="row" style="margin-top:8px;">
+              <button onclick="startLocalFromInput()">Run Local</button>
+              <button class="btn-primary" onclick="poolFromInput()">⚡ Pool All Idle GPUs</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: COMPUTE MESH -->
+      <section id="view-mesh" class="view">
+        <div class="view-header">
+          <div>
+            <h2>Compute Mesh</h2>
+            <p class="meta">Symmetric peer-to-peer cluster. Gaming/busy GPUs are skipped and auto-evicted automatically.</p>
+          </div>
+          <div class="row" style="margin:0;">
+            <button class="btn-ghost" onclick="refresh()">Refresh Telemetry</button>
+            <button class="btn-danger" onclick="stopPool()">Evict / Stop Pool</button>
+          </div>
+        </div>
+        <div id="nodes" class="mesh-grid">Loading compute nodes...</div>
+      </section>
+
+      <!-- VIEW 4: SANDBOXES & AUTOMATED TESTS -->
+      <section id="view-sandboxes" class="view">
+        <div class="view-header">
+          <div>
+            <h2>Ephemeral Sandboxes &amp; Test Runner</h2>
+            <p class="meta">Runs in isolated Zone 3 sandboxes (<code>cmd /C</code> on Windows, <code>sh -c</code> on macOS/Linux) and deletes immediately after use.</p>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="two-col" style="margin-bottom:10px;">
+            <div>
+              <label class="field-label">Execution Mode / Test Preset</label>
+              <select id="runMode" style="width:100%">
+                <option value="remote">⚡ Dispatch to Best IDLE GPU Peer (Data / PyTorch / CLI)</option>
+                <option value="cli">Test Preset: CLI Suite</option>
+                <option value="web-playwright">Test Preset: Web App (Playwright)</option>
+                <option value="desktop-gui">Test Preset: Native Desktop GUI</option>
+                <option value="mobile-android">Test Preset: Mobile Android (adb)</option>
+                <option value="mobile-ios">Test Preset: Mobile iOS (simctl)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">Optional Zone 1 Workspace</label>
+              <input id="runWorkspace" style="width:100%" placeholder="/path/to/project (cloned via APFS CoW / reflink)" />
+            </div>
+          </div>
+          <label class="field-label">Command</label>
+          <div class="search-row">
+            <input id="runCmd" placeholder="e.g. nvidia-smi   or   python -c 'import torch; print(torch.cuda.is_available())'" onkeydown="if(event.key==='Enter')runEphemeralJob()" />
+            <button class="btn-primary" onclick="runEphemeralJob()">Run Ephemeral</button>
+          </div>
+          <div id="runMetaRow" class="row" style="margin-top:12px; display:none;"></div>
+          <pre id="runOut" class="code-box" style="margin-top:8px;">Ready. Zone 3 sandbox is automatically deleted on exit.</pre>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title">Saved Failure Traces (Auto-Pruned After TTL)</div>
+          <div id="traces" class="meta">No failed test traces stored.</div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: STORAGE & CONNECT -->
+      <section id="view-storage" class="view">
+        <div class="view-header">
+          <div>
+            <h2>Zero-Clutter Storage &amp; External Integrations</h2>
+            <p class="meta">Zone 1 (your code &amp; data) is strictly isolated and never touched by garbage collection.</p>
+          </div>
+          <button class="btn-primary" onclick="sweepGc()">🧹 Sweep Zone 3 Caches</button>
+        </div>
+
+        <div class="two-col">
+          <div class="panel">
+            <div class="panel-title">4-Zone Storage Audit</div>
+            <div id="gcCards" class="stat-grid">Loading...</div>
+            <div class="divider"></div>
+            <div class="panel-title">Granted Zone 1 Folders</div>
+            <div class="search-row">
+              <input id="folderInput" placeholder="/Users/you/Projects/my-app" onkeydown="if(event.key==='Enter')addFolder()" />
+              <button class="btn-primary" onclick="addFolder()">Grant</button>
+            </div>
+            <div id="folders" class="meta" style="margin-top:10px;">No folders granted yet.</div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">Connect External Agents &amp; Harnesses</div>
+            <label class="field-label">OpenAI-Compatible Endpoint (OpenCode, Cline, Goose, Open WebUI)</label>
+            <div class="copy-row">
+              <code id="openaiUrl">http://127.0.0.1:7777/v1</code>
+              <button class="btn-sm" onclick="copyEl('openaiUrl')">Copy</button>
+            </div>
+
+            <label class="field-label" style="margin-top:14px;">Claude Code MCP Registration</label>
+            <div class="copy-row">
+              <code id="claudeMcpCmd">claude mcp add locail -- locail mcp</code>
+              <button class="btn-sm" onclick="copyEl('claudeMcpCmd')">Copy</button>
+            </div>
+
+            <label class="field-label" style="margin-top:14px;">Antigravity / OpenCode / Cursor MCP JSON</label>
+            <pre id="mcpJsonSnippet" class="code-box"></pre>
+            <button class="btn-sm" style="margin-top:6px;" onclick="copyEl('mcpJsonSnippet')">Copy JSON</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

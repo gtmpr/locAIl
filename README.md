@@ -6,12 +6,12 @@ Designed for developers with heterogeneous personal hardware (e.g., an Apple Sil
 
 ---
 
-## Status: What's Done (v0.5.0 — locAIl Studio)
+## Status: What's Done (v0.6.0 — locAIl Studio)
 
 | Component | Status | Details |
 | :--- | :---: | :--- |
-| **locAIl Studio Tabbed UI** | Done | Embedded 3-tab desktop UI (`http://127.0.0.1:7777`): **Chat & Code** (live SSE streaming + Markdown/code blocks across local GPUs & `claude`/`agy` CLIs), **Models & GPU Pool**, and **Cluster & Sandboxes**. |
-| **Hugging Face GGUF Search & Live Downloader** | Done | Search HF Hub GGUF models with live **Hardware Fit Badges** (*Fits on node* vs *Needs Pool*) and streaming downloads into Zone 4 with real-time progress bar & MB/s (`/api/hf/*`). |
+| **Modular Studio Desktop UI (`apps/studio-ui/`)** | Done | Built from scratch (100% MIT / Apache-2.0) with a left-rail desktop layout: **Chat & Vibe Code** (SSE streaming, Markdown/code copy, clickable Zone 1 File Tree + Code Preview + Attach to Chat + Inline Git Diff), **Model Hub**, **Compute Mesh**, **Sandboxes & Tests**, and **Storage & Connect**. |
+| **Hugging Face GGUF Search, Fit Badges & Live Downloader** | Done | Search HF Hub GGUF models with live **Hardware Fit Badges** (*Fits on node* vs *Needs Pool*), engine readiness banner, and streaming downloads into Zone 4 with real-time progress bar & MB/s (`/api/hf/*`). |
 | **One-Click "Pool All Idle GPUs"** | Done | Auto-starts `rpc-server` on every IDLE LAN peer (skipping BUSY gaming PCs) and launches `llama-server --rpc ...` in one click (`/api/pool/start`, `/api/pool/stop`). |
 | **Symmetric Peer Daemon (`locail` / `locail up`)** | Done | Single ~10 MB Rust binary; double-clicking auto-creates config, starts the daemon, and opens `http://127.0.0.1:7777`. |
 | **LAN Auto-Discovery (`mDNS`) & Dynamic GPU Telemetry** | Done | Zero-config `_locail._tcp.local.` discovery + direct **NVML FFI** (Windows/Linux), **AMD ROCm** (Linux), Apple Silicon unified memory (macOS), configurable `priority_weight`, and **Gaming Auto-Evict**. |

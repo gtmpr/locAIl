@@ -1,0 +1,470 @@
+let latestPeers = [];
+let chatHistory = [];
+let currentPreviewFile = null;
+let attachedContext = null;
+
+function switchView(id, btn) {
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+  document.getElementById('view-' + id).classList.add('active');
+  if (btn) btn.classList.add('active');
+}
+
+function switchInspectorTab(id, btn) {
+  document.querySelectorAll('.ins-pane').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.ins-tab').forEach(b => b.classList.remove('active'));
+  document.getElementById('ins-' + id).classList.add('active');
+  if (btn) btn.classList.add('active');
+  if (id === 'diff') refreshInspectorDiff();
+}
+
+function toggleInspector() {
+  document.getElementById('workspaceInspector').classList.toggle('hidden');
+}
+
+function fmtBytes(b) {
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
+  return (b / 1073741824).toFixed(2) + ' GB';
+}
+
+function escapeHtml(s) {
+  return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function renderMarkdown(md) {
+  const parts = (md || '').split(/```/g);
+  return parts.map((p, idx) => {
+    if (idx % 2 === 1) {
+      const nl = p.indexOf('\n');
+      const code = nl >= 0 ? p.slice(nl + 1) : p;
+      const cid = 'cb_' + Math.random().toString(36).slice(2, 9);
+      return `<div class="code-block-wrap"><button class="code-copy-btn btn-sm" onclick="copyEl('${cid}')">Copy</button><pre id="${cid}" class="code-box">${escapeHtml(code)}</pre></div>`;
+    }
+    return escapeHtml(p)
+      .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\n/g, '<br/>');
+  }).join('');
+}
+
+function copyEl(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  navigator.clipboard.writeText(el.textContent || '');
+}
+
+function computeFitBadge(sizeGb) {
+  const idleNodes = latestPeers.filter(n => n.status === 'IDLE');
+  const needed = sizeGb * 1.15;
+  const single = idleNodes.find(n => (n.gpus || []).some(g => g.free_vram_gb >= needed));
+  if (single) return `<span class="badge FIT">Fits on ${single.name}</span>`;
+  const totalIdle = idleNodes.reduce((sum, n) => sum + (n.gpus || []).reduce((s, g) => s + g.free_vram_gb, 0), 0);
+  if (totalIdle >= needed) return `<span class="badge POOL">Needs Pool (${totalIdle.toFixed(0)}GB idle)</span>`;
+  return `<span class="badge BIG">Exceeds idle VRAM</span>`;
+}
+
+async function refresh() {
+  try {
+    const [peersRes, gcRes, llmRes, foldersRes, tracesRes, modelsRes, dlRes, engRes] = await Promise.all([
+      fetch('/api/peers'), fetch('/api/gc'), fetch('/api/llm/status'),
+      fetch('/api/folders'), fetch('/api/traces'), fetch('/api/peers/models'),
+      fetch('/api/hf/downloads'), fetch('/api/engine/status')
+    ]);
+    const [peers, gc, llm, foldersData, tracesData, modelsData, dlData, eng] = await Promise.all([
+      peersRes.json(), gcRes.json(), llmRes.json(), foldersRes.json(),
+      tracesRes.json(), modelsRes.json(), dlRes.json(), engRes.json()
+    ]);
+    latestPeers = peers;
+
+    // Sidebar summary
+    const idleCount = peers.filter(n => n.status === 'IDLE').length;
+    const busyCount = peers.filter(n => n.status === 'BUSY').length;
+    const totalIdleGb = peers.filter(n => n.status === 'IDLE')
+      .reduce((sum, n) => sum + (n.gpus || []).reduce((s, g) => s + g.free_vram_gb, 0), 0);
+    document.getElementById('appVersion').textContent = `v${eng.version} · MIT`;
+    document.getElementById('clusterHeadline').textContent = `${idleCount}/${peers.length} IDLE` + (busyCount ? ` · ${busyCount} BUSY` : '');
+    document.getElementById('clusterMeta').textContent = `${totalIdleGb.toFixed(1)} GB free VRAM/Unified`;
+    document.getElementById('llmMiniStatus').textContent = llm.llm_running
+      ? `LLM: Running (pid ${llm.llm_pid})`
+      : (llm.rpc_worker_running ? `RPC Worker: :${llm.rpc_worker_port}` : 'LLM: Idle');
+
+    // Engine readiness banner
+    const banner = document.getElementById('engineBanner');
+    if (!eng.llama_server_installed) {
+      banner.style.display = 'block';
+      const hint = eng.os === 'macos'
+        ? 'brew install llama.cpp'
+        : (eng.os === 'windows' ? 'Download llama.cpp CUDA release from github.com/ggml-org/llama.cpp/releases and add to PATH' : 'Install llama.cpp and add llama-server to PATH');
+      banner.innerHTML = `<b>Local inference engine not detected on PATH:</b> <code>${eng.llama_server_bin}</code>. Install via <code>${hint}</code> (or route to another LAN peer or Claude/Antigravity).`;
+    } else {
+      banner.style.display = 'none';
+    }
+
+    // External integrations
+    document.getElementById('openaiUrl').textContent = eng.openai_base_url;
+    document.getElementById('claudeMcpCmd').textContent = `claude mcp add locail -- "${eng.exe_path}" mcp`;
+    document.getElementById('mcpJsonSnippet').textContent = JSON.stringify({
+      mcpServers: { locail: { command: eng.exe_path, args: ['mcp'] } }
+    }, null, 2);
+
+    // Compute Mesh Cards
+    document.getElementById('nodes').innerHTML = peers.map(n => {
+      const gpus = (n.gpus || []).map(g => {
+        const used = Math.max(0, g.total_vram_gb - g.free_vram_gb);
+        const pct = g.total_vram_gb > 0 ? Math.min(100, (used / g.total_vram_gb) * 100) : 0;
+        return `<div class="meta"><b>${g.name}</b> <span style="float:right;font-family:var(--mono)">${g.free_vram_gb.toFixed(1)} / ${g.total_vram_gb.toFixed(1)} GB free</span></div>
+                <div class="bar"><div style="width:${pct}%"></div></div>
+                <div class="meta" style="margin-top:-6px;margin-bottom:8px;">Utilization: ${g.utilization_pct}% · Vendor: ${g.vendor.toUpperCase()}</div>`;
+      }).join('');
+      return `<div class="panel" style="margin-bottom:0">
+        <div class="row" style="margin-bottom:6px">
+          <strong style="font-size:15px">${n.name}</strong>
+          <span class="badge ${n.status}">${n.status}</span>
+        </div>
+        <div class="meta" style="margin-bottom:10px;font-family:var(--mono)">${n.os}/${n.arch} · weight=${(n.priority_weight || 1).toFixed(1)} · ${n.endpoint}</div>
+        ${n.status_reason ? `<div class="meta" style="color:var(--amber);margin-bottom:8px;">⚠ ${n.status_reason}</div>` : ''}
+        ${gpus}
+        <div class="meta" style="padding-top:6px;border-top:1px solid var(--border);">
+          LLM: <b>${n.llm_reachable ? 'Ready' : 'Stopped'}</b> &nbsp;·&nbsp; CLIs: <b>${(n.cli_adapters || []).join(', ') || 'none'}</b>
+        </div>
+      </div>`;
+    }).join('');
+
+    // Downloads
+    const dls = dlData.downloads || [];
+    document.getElementById('hfDownloads').innerHTML = dls.length ? dls.map(d =>
+      `<div style="margin-bottom:10px;padding:9px;background:#0a0e14;border:1px solid var(--border);border-radius:8px;">
+        <div class="row" style="margin-bottom:4px;">
+          <span style="font-size:12px;"><b>${d.filename}</b> · ${d.status}</span>
+          <span class="meta" style="font-family:var(--mono)">${d.pct}% · ${d.speed_mb_s} MB/s</span>
+        </div>
+        <div class="bar" style="margin:4px 0;"><div style="width:${d.pct}%"></div></div>
+        ${d.error ? `<div class="meta" style="color:var(--red)">${d.error}</div>` : ''}
+      </div>`
+    ).join('') : '';
+
+    // Peer Models
+    const pm = modelsData.peers || [];
+    const modelRows = pm.flatMap(p => (p.files || []).map(f => {
+      const escPath = f.relative_path.replace(/'/g, "\\'");
+      return `<div class="row" style="padding:8px 0;border-bottom:1px solid var(--border);">
+        <div>
+          <b style="font-size:13px">${f.relative_path}</b>
+          <div class="meta">${fmtBytes(f.size_bytes)} on ${p.node} ${computeFitBadge(f.size_bytes / 1073741824)}</div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          ${p.is_local
+            ? `<button class="btn-sm" onclick="launchModel('${escPath}', false)">Run Local</button><button class="btn-sm btn-primary" onclick="launchModel('${escPath}', true)">Pool GPUs</button>`
+            : `<button class="btn-sm" onclick="pullModel('${p.endpoint}','${f.blake3}','${escPath}')">Pull via LAN</button>`}
+        </div>
+      </div>`;
+    }));
+    document.getElementById('peerModels').innerHTML = modelRows.length
+      ? modelRows.join('')
+      : 'No cached .gguf models in Zone 4 yet. Search & download one on the left.';
+
+    // Folders dropdown + pills
+    const fl = foldersData.folders || [];
+    const wsSel = document.getElementById('chatWorkspace');
+    const prevWs = wsSel.value;
+    wsSel.innerHTML = `<option value="">No workspace attached</option>` +
+      fl.map(p => `<option value="${escapeHtml(p)}" ${p === prevWs ? 'selected' : ''}>📁 ${escapeHtml(p)}</option>`).join('');
+
+    document.getElementById('folders').innerHTML = fl.length
+      ? fl.map(p => {
+          const esc = p.replace(/'/g, "\\'");
+          return `<span class="pill">📁 ${escapeHtml(p)} <button class="btn-sm" onclick="removeFolder('${esc}')">✕</button></span>`;
+        }).join('')
+      : 'No folders granted yet.';
+
+    // 4-Zone Storage Cards
+    document.getElementById('gcCards').innerHTML = `
+      <div class="stat-box"><div class="meta">Zone 1: Code &amp; Data</div><div class="stat-val" style="color:var(--emerald)">Protected</div></div>
+      <div class="stat-box"><div class="meta">Zone 3: Ephemeral Sandboxes</div><div class="stat-val">${gc.sandboxes_count} (${fmtBytes(gc.sandboxes_bytes)})</div></div>
+      <div class="stat-box"><div class="meta">Zone 3: Failure Traces</div><div class="stat-val">${gc.traces_count} (${fmtBytes(gc.traces_bytes)})</div></div>
+      <div class="stat-box"><div class="meta">Zone 4: Model Cache</div><div class="stat-val">${gc.models_count} (${fmtBytes(gc.models_bytes)})</div></div>
+    `;
+
+    // Traces
+    const tr = tracesData.traces || [];
+    document.getElementById('traces').innerHTML = tr.length
+      ? tr.map(t => `<details style="margin-bottom:8px;"><summary class="meta" style="cursor:pointer;">${escapeHtml(t.name)}</summary><pre class="code-box" style="margin-top:6px;">${escapeHtml(t.preview)}</pre></details>`).join('')
+      : 'No failed test traces stored.';
+  } catch (e) { console.error(e); }
+}
+
+// Workspace Inspector
+async function loadWorkspaceInspector() {
+  const ws = document.getElementById('chatWorkspace').value;
+  const treeEl = document.getElementById('fileTree');
+  document.getElementById('filePreviewWrap').style.display = 'none';
+  if (!ws) {
+    treeEl.textContent = 'Select or grant a Zone 1 folder to browse files.';
+    return;
+  }
+  treeEl.textContent = 'Loading files...';
+  const r = await fetch('/api/workspace/tree?workspace=' + encodeURIComponent(ws));
+  if (!r.ok) { treeEl.textContent = await r.text(); return; }
+  const data = await r.json();
+  treeEl.innerHTML = (data.files || []).map(f => {
+    const esc = f.path.replace(/'/g, "\\'");
+    return `<div class="file-row" onclick="previewFile('${esc}')"><span>${escapeHtml(f.path)}</span><span class="meta">${fmtBytes(f.size)}</span></div>`;
+  }).join('') || 'Empty folder.';
+}
+
+async function previewFile(rel) {
+  const ws = document.getElementById('chatWorkspace').value;
+  if (!ws) return;
+  const r = await fetch('/api/workspace/file?workspace=' + encodeURIComponent(ws) + '&rel=' + encodeURIComponent(rel));
+  if (!r.ok) return;
+  const data = await r.json();
+  currentPreviewFile = data;
+  document.getElementById('filePreviewName').textContent = data.path;
+  document.getElementById('filePreviewCode').textContent = data.content;
+  document.getElementById('filePreviewWrap').style.display = 'block';
+}
+
+function attachCurrentFile() {
+  if (!currentPreviewFile) return;
+  attachedContext = currentPreviewFile;
+  const bar = document.getElementById('attachedContextBar');
+  bar.style.display = 'flex';
+  bar.innerHTML = `<span>📎 Attached: <b>${escapeHtml(attachedContext.path)}</b></span> <button class="btn-sm" onclick="clearAttachment()">Remove</button>`;
+}
+
+function clearAttachment() {
+  attachedContext = null;
+  document.getElementById('attachedContextBar').style.display = 'none';
+}
+
+async function refreshInspectorDiff() {
+  const ws = document.getElementById('chatWorkspace').value;
+  const box = document.getElementById('inspectorDiffOut');
+  if (!ws) { box.textContent = 'Select a granted workspace first.'; return; }
+  box.textContent = 'Loading git diff...';
+  const r = await fetch('/api/worktree/diff', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workspace: ws })
+  });
+  const d = await r.json();
+  box.textContent = (d.status || '(clean working tree)') + '\n\n' + (d.diff || '');
+}
+
+// Chat
+function usePrompt(text) {
+  document.getElementById('chatInput').value = text;
+  document.getElementById('chatInput').focus();
+}
+
+async function sendMessage() {
+  const input = document.getElementById('chatInput');
+  const raw = input.value.trim();
+  if (!raw) return;
+  input.value = '';
+  const model = document.getElementById('chatModel').value;
+
+  const fullContent = attachedContext
+    ? `File: ${attachedContext.path}\n\`\`\`\n${attachedContext.content}\n\`\`\`\n\n${raw}`
+    : raw;
+  clearAttachment();
+
+  const log = document.getElementById('chatLog');
+  if (chatHistory.length === 0) log.innerHTML = '';
+  chatHistory.push({ role: 'user', content: fullContent });
+
+  log.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="msg-head"><span>You</span><span>${model}</span></div>${escapeHtml(raw)}</div>`);
+  const assistantEl = document.createElement('div');
+  assistantEl.className = 'msg assistant';
+  assistantEl.innerHTML = `<div class="msg-head"><span>${model}</span><span class="route-meta">Routing...</span></div><div class="msg-body">...</div>`;
+  log.appendChild(assistantEl);
+  log.scrollTop = log.scrollHeight;
+
+  const bodyEl = assistantEl.querySelector('.msg-body');
+  const metaEl = assistantEl.querySelector('.route-meta');
+  const useStream = model !== 'claude' && model !== 'agy';
+  const t0 = performance.now();
+
+  try {
+    const resp = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, messages: chatHistory, stream: useStream })
+    });
+    const routedNode = resp.headers.get('X-Locail-Node') || model;
+    metaEl.textContent = `Node: ${routedNode}`;
+
+    if (!resp.ok) {
+      bodyEl.innerHTML = `<span style="color:var(--red)">${escapeHtml(await resp.text())}</span>`;
+      return;
+    }
+
+    if (useStream && resp.body) {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let full = '';
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          const data = line.slice(6).trim();
+          if (data === '[DONE]') continue;
+          try {
+            const parsed = JSON.parse(data);
+            const delta = parsed.choices?.[0]?.delta?.content || '';
+            if (delta) {
+              full += delta;
+              bodyEl.innerHTML = renderMarkdown(full);
+              log.scrollTop = log.scrollHeight;
+            }
+          } catch {}
+        }
+      }
+      metaEl.textContent = `Node: ${routedNode} · ${((performance.now() - t0) / 1000).toFixed(1)}s`;
+      chatHistory.push({ role: 'assistant', content: full });
+    } else {
+      const data = await resp.json();
+      const text = data.choices?.[0]?.message?.content || JSON.stringify(data, null, 2);
+      bodyEl.innerHTML = renderMarkdown(text);
+      metaEl.textContent = `Node: ${routedNode} · ${((performance.now() - t0) / 1000).toFixed(1)}s`;
+      chatHistory.push({ role: 'assistant', content: text });
+    }
+  } catch (e) {
+    bodyEl.innerHTML = `<span style="color:var(--red)">${escapeHtml(String(e))}</span>`;
+  }
+  log.scrollTop = log.scrollHeight;
+}
+
+function clearChat() {
+  chatHistory = [];
+  document.getElementById('chatLog').innerHTML = '';
+}
+
+// Models & Pool
+function quickHf(q) { document.getElementById('hfQuery').value = q; searchHf(); }
+
+async function searchHf() {
+  const q = document.getElementById('hfQuery').value.trim();
+  const box = document.getElementById('hfResults');
+  box.textContent = 'Searching Hugging Face Hub...';
+  const r = await fetch('/api/hf/search?q=' + encodeURIComponent(q));
+  if (!r.ok) { box.textContent = 'Search failed: ' + await r.text(); return; }
+  const results = (await r.json()).results || [];
+  if (!results.length) { box.textContent = 'No GGUF models found.'; return; }
+  box.innerHTML = results.map(m => `
+    <div style="margin-bottom:10px;padding:11px;background:#0a0e14;border:1px solid var(--border);border-radius:9px;">
+      <div class="row" style="margin-bottom:6px;">
+        <strong style="font-size:13px">${m.repo_id}</strong>
+        <span class="meta">↓ ${m.downloads.toLocaleString()}</span>
+      </div>
+      ${m.gguf_files.map(f => `
+        <div class="row" style="margin-bottom:4px;font-size:12px;">
+          <span>${f.filename} (${f.size_gb} GB) ${computeFitBadge(f.size_gb)}</span>
+          <button class="btn-sm" onclick="downloadHf('${m.repo_id}','${f.filename}')">Download</button>
+        </div>
+      `).join('')}
+    </div>
+  `).join('');
+}
+
+async function downloadHf(repo_id, filename) {
+  await fetch('/api/hf/download', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo_id, filename })
+  });
+  await refresh();
+}
+
+async function launchModel(filename, pooled) {
+  const url = pooled ? '/api/pool/start' : '/api/llm/start';
+  const r = await fetch(url, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model_path: filename })
+  });
+  if (!r.ok) alert(await r.text());
+  await refresh();
+}
+
+async function startLocalFromInput() {
+  const model_path = document.getElementById('modelPath').value.trim();
+  if (!model_path) return alert('Enter a local .gguf path');
+  await launchModel(model_path, false);
+}
+async function poolFromInput() {
+  const model_path = document.getElementById('modelPath').value.trim();
+  if (!model_path) return alert('Enter a local .gguf path');
+  await launchModel(model_path, true);
+}
+async function stopLlm() { await fetch('/api/llm/stop', { method: 'POST' }); await refresh(); }
+async function stopPool() { await fetch('/api/pool/stop', { method: 'POST' }); await refresh(); }
+async function pullModel(peer, blake3, filename) {
+  const r = await fetch('/api/sync/pull-model', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ peer, blake3, filename })
+  });
+  if (!r.ok) alert(await r.text());
+  await refresh();
+}
+
+// Sandboxes, Folders & GC
+async function addFolder() {
+  const path = document.getElementById('folderInput').value.trim();
+  if (!path) return;
+  const r = await fetch('/api/folders', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path })
+  });
+  if (!r.ok) alert(await r.text());
+  document.getElementById('folderInput').value = '';
+  await refresh();
+}
+async function removeFolder(path) {
+  await fetch('/api/folders/remove', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path })
+  });
+  await refresh();
+}
+async function runEphemeralJob() {
+  const mode = document.getElementById('runMode').value;
+  const cmdStr = document.getElementById('runCmd').value.trim();
+  if (!cmdStr) return;
+  const ws = document.getElementById('runWorkspace').value.trim() || null;
+  const out = document.getElementById('runOut');
+  const metaRow = document.getElementById('runMetaRow');
+  out.textContent = 'Running in ephemeral Zone 3 sandbox...';
+  metaRow.style.display = 'none';
+  const url = mode === 'remote' ? '/api/dispatch/exec' : '/api/test';
+  const body = mode === 'remote'
+    ? { shell_command: cmdStr, workspace: ws, prefer_remote_gpu: true }
+    : { target: mode, shell_command: cmdStr, workspace: ws };
+  const r = await fetch(url, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  const res = await r.json();
+  const ok = res.exit_code === 0 || res.passed === true;
+  metaRow.style.display = 'flex';
+  metaRow.innerHTML = `
+    <span class="badge ${ok ? 'IDLE' : 'OFFLINE'}">${ok ? 'EXIT 0 (PASS)' : 'EXIT ' + res.exit_code + ' (FAIL)'}</span>
+    <span class="meta">Node: <b>${res.executed_on || 'local'}</b> · Duration: <b>${res.duration_ms}ms</b> · Cleaned up: <b>${res.cleaned_up}</b></span>
+  `;
+  out.textContent = [res.stdout, res.stderr].filter(Boolean).join('\n--- STDERR ---\n') || '(no output)';
+  await refresh();
+}
+async function sweepGc() {
+  await fetch('/api/gc/sweep', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sweep_models: false })
+  });
+  await refresh();
+}
+
+refresh();
+setInterval(refresh, 3000);
