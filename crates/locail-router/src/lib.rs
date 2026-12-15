@@ -1,3 +1,4 @@
+pub mod downloads;
 pub mod supervisor;
 
 use locail_core::{MeshConfig, NodeInfo, NodeStatus, StorageZones};
@@ -9,11 +10,12 @@ use locail_sync::{build_folder_manifest, build_models_manifest, pull_blob_from_p
 use locail_telemetry::PeerRegistry;
 use anyhow::Result;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use downloads::{search_hf_gguf, DownloadManager};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -33,8 +35,32 @@ pub struct AppState {
     pub registry: PeerRegistry,
     pub zones: StorageZones,
     pub supervisor: LlmSupervisor,
+    pub downloads: DownloadManager,
     pub allowed_folders: Arc<RwLock<Vec<PathBuf>>>,
     pub http: reqwest::Client,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HfSearchQuery {
+    #[serde(default)]
+    pub q: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HfDownloadRequest {
+    pub repo_id: String,
+    pub filename: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PoolStartRequest {
+    pub model_path: String,
+    #[serde(default = "default_pool_ctx")]
+    pub ctx_size: u32,
+}
+
+fn default_pool_ctx() -> u32 {
+    8192
 }
 
 #[derive(Debug, Deserialize)]
@@ -136,6 +162,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/llm/stop", post(post_llm_stop))
         .route("/api/rpc/start", post(post_rpc_start))
         .route("/api/rpc/stop", post(post_rpc_stop))
+        .route("/api/pool/start", post(post_pool_start))
+        .route("/api/pool/stop", post(post_pool_stop))
+        .route("/api/hf/search", get(get_hf_search))
+        .route("/api/hf/download", post(post_hf_download))
+        .route("/api/hf/downloads", get(get_hf_downloads))
         .route("/api/delegate/claude", post(post_delegate_claude))
         .route("/api/delegate/agy", post(post_delegate_agy))
         .route("/api/sync/models", get(get_models_manifest))
@@ -278,8 +309,15 @@ async fn get_llm_status(State(state): State<AppState>) -> Json<Value> {
 
 async fn post_llm_start(
     State(state): State<AppState>,
-    Json(req): Json<StartLlmRequest>,
+    Json(mut req): Json<StartLlmRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    let p = PathBuf::from(&req.model_path);
+    if !p.exists() {
+        let in_zone4 = state.zones.models_dir.join(&req.model_path);
+        if in_zone4.exists() {
+            req.model_path = in_zone4.display().to_string();
+        }
+    }
     let st = state
         .supervisor
         .start_llm(&state.config.llm.llama_server_bin, req)
@@ -312,6 +350,132 @@ async fn post_rpc_stop(State(state): State<AppState>) -> Json<Value> {
     state.supervisor.stop_rpc_worker().await;
     let st = state.supervisor.status(state.config.llm.rpc_port).await;
     Json(serde_json::to_value(st).unwrap_or_default())
+}
+
+/// One-click "Pool All Idle GPUs": starts `rpc-server` on every IDLE remote peer
+/// (skipping BUSY gaming PCs) and launches `llama-server --rpc ...` locally.
+async fn post_pool_start(
+    State(state): State<AppState>,
+    Json(req): Json<PoolStartRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let nodes = state.registry.all_nodes_ranked().await;
+    let local_id = state.registry.local_node_id.clone();
+    let mut rpc_peers = Vec::new();
+    let mut pooled_nodes = vec![state.config.resolved_node_name()];
+
+    for node in nodes {
+        if node.node_id == local_id || node.status != NodeStatus::Idle {
+            continue;
+        }
+        let start_url = format!("{}/api/rpc/start", node.endpoint.trim_end_matches('/'));
+        if let Ok(resp) = state.http.post(&start_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    let port = v
+                        .get("rpc_worker_port")
+                        .and_then(|p| p.as_u64())
+                        .unwrap_or(50052);
+                    if let Some(host) = extract_host_from_url(&node.endpoint) {
+                        rpc_peers.push(format!("{}:{}", host, port));
+                        pooled_nodes.push(node.name);
+                    }
+                }
+            }
+        }
+    }
+
+    // Allow passing either an absolute path or a filename cached inside Zone 4 models_dir
+    let resolved_path = {
+        let p = PathBuf::from(&req.model_path);
+        if p.exists() {
+            req.model_path.clone()
+        } else {
+            let in_zone4 = state.zones.models_dir.join(&req.model_path);
+            if in_zone4.exists() {
+                in_zone4.display().to_string()
+            } else {
+                req.model_path.clone()
+            }
+        }
+    };
+
+    let llm_status = state
+        .supervisor
+        .start_llm(
+            &state.config.llm.llama_server_bin,
+            StartLlmRequest {
+                model_path: resolved_path,
+                port: 8080,
+                ctx_size: req.ctx_size,
+                n_gpu_layers: 99,
+                rpc_peers: rpc_peers.clone(),
+            },
+        )
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "pooled_nodes": pooled_nodes,
+        "rpc_peers": rpc_peers,
+        "supervisor": llm_status
+    })))
+}
+
+async fn post_pool_stop(State(state): State<AppState>) -> Json<Value> {
+    state.supervisor.evict_all_vram().await;
+    let nodes = state.registry.all_nodes_ranked().await;
+    let local_id = state.registry.local_node_id.clone();
+    for node in nodes {
+        if node.node_id == local_id || node.status == NodeStatus::Offline {
+            continue;
+        }
+        let stop_url = format!("{}/api/rpc/stop", node.endpoint.trim_end_matches('/'));
+        let _ = state.http.post(&stop_url).send().await;
+    }
+    let st = state.supervisor.status(state.config.llm.rpc_port).await;
+    Json(json!({ "ok": true, "supervisor": st }))
+}
+
+async fn get_hf_search(
+    State(state): State<AppState>,
+    Query(query): Query<HfSearchQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let results = search_hf_gguf(&state.http, &query.q)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!({ "results": results })))
+}
+
+async fn post_hf_download(
+    State(state): State<AppState>,
+    Json(req): Json<HfDownloadRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let job = state
+        .downloads
+        .start_hf_download(
+            state.http.clone(),
+            state.zones.models_dir.clone(),
+            req.repo_id,
+            req.filename,
+        )
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::to_value(job).unwrap_or_default()))
+}
+
+async fn get_hf_downloads(State(state): State<AppState>) -> Json<Value> {
+    let jobs = state.downloads.list().await;
+    Json(json!({ "downloads": jobs }))
+}
+
+fn extract_host_from_url(url: &str) -> Option<String> {
+    let stripped = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(url);
+    let host_port = stripped.split('/').next()?;
+    Some(host_port.split(':').next()?.to_string())
 }
 
 async fn post_delegate_claude(

@@ -1,5 +1,6 @@
 use locail_core::{MeshConfig, NodeInfo, StorageZones};
 use locail_mcp::run_stdio_mcp;
+use locail_router::downloads::DownloadManager;
 use locail_router::supervisor::LlmSupervisor;
 use locail_router::{build_router, spawn_busy_eviction_watcher, AppState};
 use locail_sandbox::{
@@ -202,6 +203,7 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
                 registry,
                 zones,
                 supervisor,
+                downloads: DownloadManager::new(),
                 allowed_folders: Arc::new(tokio::sync::RwLock::new(
                     config.storage.allowed_folders.clone(),
                 )),

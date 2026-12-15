@@ -6,28 +6,24 @@ Designed for developers with heterogeneous personal hardware (e.g., an Apple Sil
 
 ---
 
-## Status: What's Done (v0.4.0)
+## Status: What's Done (v0.5.0 — locAIl Studio)
 
 | Component | Status | Details |
 | :--- | :---: | :--- |
+| **locAIl Studio Tabbed UI** | Done | Embedded 3-tab desktop UI (`http://127.0.0.1:7777`): **Chat & Code** (live SSE streaming + Markdown/code blocks across local GPUs & `claude`/`agy` CLIs), **Models & GPU Pool**, and **Cluster & Sandboxes**. |
+| **Hugging Face GGUF Search & Live Downloader** | Done | Search HF Hub GGUF models with live **Hardware Fit Badges** (*Fits on node* vs *Needs Pool*) and streaming downloads into Zone 4 with real-time progress bar & MB/s (`/api/hf/*`). |
+| **One-Click "Pool All Idle GPUs"** | Done | Auto-starts `rpc-server` on every IDLE LAN peer (skipping BUSY gaming PCs) and launches `llama-server --rpc ...` in one click (`/api/pool/start`, `/api/pool/stop`). |
 | **Symmetric Peer Daemon (`locail` / `locail up`)** | Done | Single ~10 MB Rust binary; double-clicking auto-creates config, starts the daemon, and opens `http://127.0.0.1:7777`. |
-| **LAN Auto-Discovery (`mDNS`)** | Done | Advertises and discovers peers on `_locail._tcp.local.` + supports `static_peers` (LAN/Tailscale). |
-| **Dynamic Cross-Platform GPU Telemetry** | Done | Direct **NVML FFI** on Windows/Linux, **AMD ROCm (`rocm-smi`)** on Linux, and Apple Silicon unified memory on macOS — zero hardcoded GPU names, with configurable `node.priority_weight`. |
-| **Gaming Auto-Evict** | Done | Automatically stops supervised `llama-server` / `rpc-server` the instant an external game or heavy app marks the node `BUSY`, immediately returning VRAM. |
-| **OpenAI-Compatible Router (`/v1`)** | Done | `/v1/models` and streaming `/v1/chat/completions` routing across IDLE local LLM nodes + direct `model: "claude"` / `"agy"` routing. |
-| **LLM & Pooled RPC Supervisor** | Done | Start/stop local `llama-server` and toggle `rpc-server` workers for cross-machine pooled inference directly from the API or embedded dashboard (`/api/llm/*`, `/api/rpc/*`). |
-| **Subscription CLI Adapters** | Done | Clean headless execution via `claude -p --output-format json` and `agy -p --output-format json` (`/api/delegate/claude`, `/api/delegate/agy`). |
-| **Cross-OS Ephemeral Sandboxes & Remote GPU Dispatch** | Done | Zone 3 sandboxes (`~/.cache/locail/runs/`) using APFS `cp -c` (macOS) / reflink (Linux), native OS shell dispatch (`cmd /C` on Windows, `sh -c` on macOS/Linux), automatic delete-after-use, and `locail run --remote` dispatch to the best IDLE GPU peer. |
-| **Automated Test Runner (`locail test`)** | Done | Presets for `cli`, `web-playwright`, `desktop-gui`, `mobile-android`, and `mobile-ios`; deletes everything on pass and saves a compact TTL-pruned failure trace in Zone 3 on fail. |
-| **Zero-Clutter Garbage Collection (`locail gc`)** | Done | Disk audit & sweep for Zone 3 sandboxes/traces and Zone 4 LRU model cache; **Zone 1 (user code & data) is never touched**. |
-| **Trusted LAN Folder & Model Sync** | Done | Multi-peer round-robin BLAKE3 delta sync for `.locailignore`-filtered Zone 1 folders (`locail sync folder`), one-click LAN model discovery & pull across peers (`/api/peers/models`, `/api/sync/pull-model`), and runtime folder allowlist + Git diff viewer (`/api/worktree/diff`). |
-| **Stdio MCP Server (`locail mcp` & `locail install-mcp`)** | Done | Exposes `mesh_status`, `mesh_delegate_claude`, `mesh_delegate_agy`, `mesh_run_ephemeral`, `mesh_run_test`, and `mesh_gc`, with `locail install-mcp` setup snippets for Claude Code, Antigravity, OpenCode, and Goose. |
-| **Interactive Embedded Web Dashboard (v0.4)** | Done | Served directly from the Rust binary at `http://localhost:7777` (live peer cards, LLM & RPC pool controls, runtime folder allowlist + Git diff, LAN model catalog + one-click pull, cross-OS ephemeral GPU/test runner, router/CLI playground, GC & trace viewer). |
-| **Cached CI & Automated GitHub Releases** | Done | GitHub Actions with `Swatinem/rust-cache` builds and publishes `locail-macos-arm64.dmg`, `locail-windows-x86_64.exe`, and `locail-linux-x86_64` directly to GitHub Releases on every `v*` tag. |
+| **LAN Auto-Discovery (`mDNS`) & Dynamic GPU Telemetry** | Done | Zero-config `_locail._tcp.local.` discovery + direct **NVML FFI** (Windows/Linux), **AMD ROCm** (Linux), Apple Silicon unified memory (macOS), configurable `priority_weight`, and **Gaming Auto-Evict**. |
+| **OpenAI-Compatible Router (`/v1`) & Subscription CLIs** | Done | Streaming `/v1/chat/completions` across IDLE local GPUs + official headless `claude -p` & `agy -p` adapters. |
+| **Cross-OS Ephemeral Sandboxes, Remote GPU & Test Runner** | Done | Zone 3 sandboxes (`cmd /C` on Windows, `sh -c` on macOS/Linux), APFS CoW/reflink cloning, automatic delete-after-use, `locail run --remote`, `locail test` presets (`cli`, `web-playwright`, `desktop-gui`, `mobile-android`, `mobile-ios`), and `locail gc`. |
+| **Trusted LAN Folder/Model Sync & Stdio MCP Server** | Done | Multi-peer BLAKE3 delta sync for `.locailignore`-filtered Zone 1 folders & Zone 4 models, inline Git diff viewer, and `locail mcp` / `locail install-mcp`. |
+| **Cached CI & Automated GitHub Releases** | Done | GitHub Actions publishes `locail-macos-arm64.dmg`, `locail-windows-x86_64.exe`, and `locail-linux-x86_64` to GitHub Releases on `v*` tags. |
 
-### Next Iteration Roadmap (v0.5.0)
-- **NAT-traversing `iroh` (`iroh-blobs`) QUIC transport** for away-from-home P2P folder & model torrenting alongside LAN HTTP.
-- **Native macOS `.app` bundle + Windows system tray icon** for zero-console background operation.
+### Next Iteration Roadmap (v0.6.0)
+- **Auto-download `llama-server` / `rpc-server`** (CUDA on Windows, Metal on macOS) on first click if not already on PATH.
+- **NAT-traversing `iroh` (`iroh-blobs`) QUIC transport** for away-from-home P2P folder & model torrenting.
+- **Native macOS `.app` menu-bar & Windows system tray wrapper** (Tauri).
 
 ---
 
