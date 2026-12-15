@@ -81,6 +81,12 @@ enum Commands {
     },
     /// Start the stdio JSON-RPC 2.0 MCP server (for Claude Code, Antigravity, OpenCode, Goose)
     Mcp,
+    /// Print or install the MCP server config for Claude Code, Antigravity, or OpenCode/Goose
+    InstallMcp {
+        /// Target client: print (default), claude, or agy
+        #[arg(long, default_value = "print")]
+        target: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -276,6 +282,7 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
             let req = EphemeralRunRequest {
                 workspace,
                 command: cmd,
+                shell_command: None,
                 delete_after_use: !keep,
                 timeout_secs: Some(300),
             };
@@ -306,6 +313,7 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
                 target: parsed_target,
                 workspace,
                 command: cmd,
+                shell_command: None,
                 timeout_secs: Some(600),
             };
             let res = run_ephemeral_test(&zones, &req).await?;
@@ -352,6 +360,35 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
         },
         Commands::Mcp => {
             run_stdio_mcp(config).await?;
+        }
+        Commands::InstallMcp { target } => {
+            let exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "locail".to_string());
+            let snippet = serde_json::json!({
+                "mcpServers": {
+                    "locail": {
+                        "command": exe,
+                        "args": ["mcp"]
+                    }
+                }
+            });
+            match target.as_str() {
+                "claude" => {
+                    println!("Run this command to register locAIl with Claude Code:");
+                    println!("  claude mcp add locail -- \"{}\" mcp", exe);
+                }
+                "agy" => {
+                    println!("Add this entry to ~/.gemini/antigravity/mcp_config.json:");
+                    println!("{}", serde_json::to_string_pretty(&snippet)?);
+                }
+                _ => {
+                    println!("MCP server config (Antigravity / OpenCode / Goose / Cursor):");
+                    println!("{}", serde_json::to_string_pretty(&snippet)?);
+                    println!("\nClaude Code CLI one-liner:");
+                    println!("  claude mcp add locail -- \"{}\" mcp", exe);
+                }
+            }
         }
     }
 

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>locAIl — Symmetric Compute Control Plane (v0.3)</title>
+  <title>locAIl — Symmetric Compute Control Plane (v0.4)</title>
   <style>
     :root { --bg: #0d1117; --card: #161b22; --border: #30363d; --text: #e6edf3; --muted: #8b949e; --green: #3fb950; --amber: #d29922; --red: #f85149; --blue: #58a6ff; }
     * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
@@ -34,7 +34,7 @@
 <body>
   <header>
     <div>
-      <h1>locAIl Control Plane <span class="badge IDLE">v0.3</span></h1>
+      <h1>locAIl Control Plane <span class="badge IDLE">v0.4</span></h1>
       <div class="sub">Symmetric P2P GPU Mesh · Gaming Auto-Evict · OpenAI Router (<code>/v1</code>) · Zero-Clutter Sandboxes</div>
     </div>
     <div style="display:flex; gap:8px;">
@@ -105,17 +105,22 @@
 
   <div class="two-col">
     <div>
-      <div class="section-title">Granted Zone 1 Folders (P2P Sync &amp; Agent Access)</div>
+      <div class="section-title">Granted Zone 1 Folders (P2P Sync &amp; Git Diff)</div>
       <div class="card">
         <div class="row">
           <input id="folderInput" style="flex:1" placeholder="/path/to/project" />
           <button onclick="addFolder()">Grant Folder</button>
         </div>
         <div id="folders" class="meta">None granted yet.</div>
+        <pre id="diffOut" style="display:none; margin-top:10px"></pre>
       </div>
     </div>
 
     <div>
+      <div class="section-title">LAN Model Cache &amp; One-Click Peer Pull (BLAKE3 Verified)</div>
+      <div class="card">
+        <div id="peerModels" class="meta">Scanning peers...</div>
+      </div>
       <div class="section-title">Zero-Clutter Storage &amp; Saved Failure Traces</div>
       <div class="card">
         <div id="gc" class="meta">Loading...</div>
@@ -132,11 +137,11 @@
       return (b/1073741824).toFixed(2) + " GB";
     }
     async function refresh() {
-      const [peersRes, gcRes, llmRes, foldersRes, tracesRes] = await Promise.all([
-        fetch('/api/peers'), fetch('/api/gc'), fetch('/api/llm/status'), fetch('/api/folders'), fetch('/api/traces')
+      const [peersRes, gcRes, llmRes, foldersRes, tracesRes, modelsRes] = await Promise.all([
+        fetch('/api/peers'), fetch('/api/gc'), fetch('/api/llm/status'), fetch('/api/folders'), fetch('/api/traces'), fetch('/api/peers/models')
       ]);
-      const [peers, gc, llm, foldersData, tracesData] = await Promise.all([
-        peersRes.json(), gcRes.json(), llmRes.json(), foldersRes.json(), tracesRes.json()
+      const [peers, gc, llm, foldersData, tracesData, modelsData] = await Promise.all([
+        peersRes.json(), gcRes.json(), llmRes.json(), foldersRes.json(), tracesRes.json(), modelsRes.json()
       ]);
 
       document.getElementById('nodes').innerHTML = peers.map(n => {
@@ -161,8 +166,19 @@
 
       const fl = foldersData.folders || [];
       document.getElementById('folders').innerHTML = fl.length
-        ? fl.map(p => `<span class="pill">${p} <button style="padding:2px 6px;font-size:11px" onclick="removeFolder('${p.replace(/'/g, "\\'")}')">x</button></span>`).join('')
+        ? fl.map(p => {
+            const esc = p.replace(/'/g, "\\'");
+            return `<span class="pill">${p} <button style="padding:2px 6px;font-size:11px" onclick="showDiff('${esc}')">diff</button> <button style="padding:2px 6px;font-size:11px" onclick="removeFolder('${esc}')">x</button></span>`;
+          }).join('')
         : 'No folders granted yet.';
+
+      const pm = modelsData.peers || [];
+      const modelRows = pm.flatMap(p => (p.files || []).map(f =>
+        `<div class="row" style="margin-bottom:4px"><span><b>${f.relative_path}</b> (${fmtBytes(f.size_bytes)}) on ${p.node}</span>` +
+        (p.is_local ? `<span class="badge IDLE">Local</span>` : `<button style="padding:3px 8px;font-size:11px" onclick="pullModel('${p.endpoint}','${f.blake3}','${f.relative_path}')">Pull via LAN</button>`) +
+        `</div>`
+      ));
+      document.getElementById('peerModels').innerHTML = modelRows.length ? modelRows.join('') : 'No cached .gguf models found in Zone 4 across peers yet.';
 
       document.getElementById('gc').innerHTML =
         `<b>Zone 3 Sandboxes:</b> ${gc.sandboxes_count} (${fmtBytes(gc.sandboxes_bytes)}) · ` +
@@ -196,6 +212,20 @@
       await fetch('/api/folders/remove', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ path }) });
       await refresh();
     }
+    async function showDiff(workspace) {
+      const box = document.getElementById('diffOut');
+      box.style.display = 'block';
+      box.textContent = 'Loading git status & diff...';
+      const r = await fetch('/api/worktree/diff', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ workspace }) });
+      const d = await r.json();
+      box.textContent = (d.status || '(clean working tree)') + '\n\n' + (d.diff || '');
+    }
+    async function pullModel(peer, blake3, filename) {
+      alert('Pulling ' + filename + ' over LAN from ' + peer + '...');
+      const r = await fetch('/api/sync/pull-model', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ peer, blake3, filename }) });
+      if (!r.ok) alert(await r.text());
+      await refresh();
+    }
     async function runEphemeralJob() {
       const mode = document.getElementById('runMode').value;
       const cmdStr = document.getElementById('runCmd').value.trim();
@@ -203,11 +233,10 @@
       const ws = document.getElementById('runWorkspace').value.trim() || null;
       const out = document.getElementById('runOut');
       out.textContent = 'Running in ephemeral Zone 3 sandbox...';
-      const command = ['sh', '-c', cmdStr];
       const url = mode === 'remote' ? '/api/dispatch/exec' : '/api/test';
       const body = mode === 'remote'
-        ? { command, workspace: ws, prefer_remote_gpu: true }
-        : { target: mode, command, workspace: ws };
+        ? { shell_command: cmdStr, workspace: ws, prefer_remote_gpu: true }
+        : { target: mode, shell_command: cmdStr, workspace: ws };
       const r = await fetch(url, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
       out.textContent = JSON.stringify(await r.json(), null, 2);
       await refresh();

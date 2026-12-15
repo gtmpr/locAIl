@@ -210,6 +210,7 @@ pub async fn run_stdio_mcp(config: MeshConfig) -> Result<()> {
                         let run_req = EphemeralRunRequest {
                             workspace,
                             command,
+                            shell_command: None,
                             delete_after_use: true,
                             timeout_secs: Some(300),
                         };
@@ -247,6 +248,7 @@ pub async fn run_stdio_mcp(config: MeshConfig) -> Result<()> {
                             target,
                             workspace,
                             command,
+                            shell_command: None,
                             timeout_secs: Some(600),
                         };
                         match run_ephemeral_test(&zones, &test_req).await {

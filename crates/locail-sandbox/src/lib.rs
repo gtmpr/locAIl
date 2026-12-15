@@ -10,7 +10,11 @@ use walkdir::WalkDir;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EphemeralRunRequest {
     pub workspace: Option<PathBuf>,
+    #[serde(default)]
     pub command: Vec<String>,
+    /// Optional raw shell string; executed via `cmd /C` on Windows and `sh -c` on macOS/Linux.
+    #[serde(default)]
+    pub shell_command: Option<String>,
     #[serde(default = "default_true")]
     pub delete_after_use: bool,
     #[serde(default)]
@@ -113,9 +117,24 @@ pub async fn run_ephemeral(
     zones: &StorageZones,
     req: &EphemeralRunRequest,
 ) -> Result<EphemeralRunResult> {
-    if req.command.is_empty() {
-        anyhow::bail!("command cannot be empty");
-    }
+    let resolved_cmd: Vec<String> = if let Some(ref sh) = req.shell_command {
+        if sh.trim().is_empty() {
+            anyhow::bail!("shell_command cannot be empty");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            vec!["cmd".to_string(), "/C".to_string(), sh.clone()]
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            vec!["sh".to_string(), "-c".to_string(), sh.clone()]
+        }
+    } else {
+        if req.command.is_empty() {
+            anyhow::bail!("command cannot be empty");
+        }
+        req.command.clone()
+    };
 
     let mut sandbox = EphemeralSandbox::create(
         zones,
@@ -125,9 +144,9 @@ pub async fn run_ephemeral(
     let run_id = sandbox.run_id.clone();
     let start = Instant::now();
 
-    let mut cmd = Command::new(&req.command[0]);
-    if req.command.len() > 1 {
-        cmd.args(&req.command[1..]);
+    let mut cmd = Command::new(&resolved_cmd[0]);
+    if resolved_cmd.len() > 1 {
+        cmd.args(&resolved_cmd[1..]);
     }
     cmd.current_dir(&sandbox.root);
     // Keep any temp files, caches, or uv venvs strictly inside this ephemeral sandbox
@@ -183,7 +202,10 @@ pub enum TestTarget {
 pub struct EphemeralTestRequest {
     pub target: TestTarget,
     pub workspace: Option<PathBuf>,
+    #[serde(default)]
     pub command: Vec<String>,
+    #[serde(default)]
+    pub shell_command: Option<String>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
@@ -211,6 +233,7 @@ pub async fn run_ephemeral_test(
     let run_req = EphemeralRunRequest {
         workspace: req.workspace.clone(),
         command: req.command.clone(),
+        shell_command: req.shell_command.clone(),
         delete_after_use: true,
         timeout_secs: req.timeout_secs.or(Some(600)),
     };
@@ -476,7 +499,8 @@ mod tests {
         };
         let req = EphemeralRunRequest {
             workspace: None,
-            command: vec!["echo".into(), "zero-clutter-ok".into()],
+            command: vec![],
+            shell_command: Some("echo zero-clutter-ok".into()),
             delete_after_use: true,
             timeout_secs: Some(10),
         };
@@ -505,7 +529,8 @@ mod tests {
             &EphemeralTestRequest {
                 target: TestTarget::Cli,
                 workspace: None,
-                command: vec!["echo".into(), "ok".into()],
+                command: vec![],
+                shell_command: Some("echo ok".into()),
                 timeout_secs: Some(10),
             },
         )
@@ -520,7 +545,8 @@ mod tests {
             &EphemeralTestRequest {
                 target: TestTarget::WebPlaywright,
                 workspace: None,
-                command: vec!["sh".into(), "-c".into(), "echo boom >&2; exit 2".into()],
+                command: vec![],
+                shell_command: Some("echo boom >&2 && exit 2".into()),
                 timeout_secs: Some(10),
             },
         )

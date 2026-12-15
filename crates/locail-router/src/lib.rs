@@ -5,7 +5,7 @@ use locail_sandbox::{
     gc_audit, gc_sweep, run_ephemeral, run_ephemeral_test, EphemeralRunRequest,
     EphemeralTestRequest,
 };
-use locail_sync::{build_folder_manifest, build_models_manifest};
+use locail_sync::{build_folder_manifest, build_models_manifest, pull_blob_from_peer, SyncManifest};
 use locail_telemetry::PeerRegistry;
 use anyhow::Result;
 use axum::body::Body;
@@ -93,13 +93,28 @@ pub struct SweepRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct RemoteDispatchRequest {
+    #[serde(default)]
     pub command: Vec<String>,
+    #[serde(default)]
+    pub shell_command: Option<String>,
     #[serde(default)]
     pub prefer_remote_gpu: bool,
     #[serde(default)]
     pub workspace: Option<PathBuf>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PullModelRequest {
+    pub peer: String,
+    pub blake3: String,
+    pub filename: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WorktreeDiffRequest {
+    pub workspace: String,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -125,6 +140,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/delegate/agy", post(post_delegate_agy))
         .route("/api/sync/models", get(get_models_manifest))
         .route("/api/sync/blob/models/:hash", get(get_model_blob))
+        .route("/api/peers/models", get(get_all_peer_models))
+        .route("/api/sync/pull-model", post(post_pull_model))
+        .route("/api/worktree/diff", post(post_worktree_diff))
         .route("/api/sync/folder/:name/manifest", get(get_folder_manifest))
         .route("/api/sync/blob/folder/:name/:hash", get(get_folder_blob))
         .route("/v1/models", get(openai_models))
@@ -200,6 +218,7 @@ async fn post_dispatch_exec(
                 let payload = EphemeralRunRequest {
                     workspace: None,
                     command: req.command.clone(),
+                    shell_command: req.shell_command.clone(),
                     delete_after_use: true,
                     timeout_secs: req.timeout_secs,
                 };
@@ -228,6 +247,7 @@ async fn post_dispatch_exec(
     let local_req = EphemeralRunRequest {
         workspace: req.workspace,
         command: req.command,
+        shell_command: req.shell_command,
         delete_after_use: true,
         timeout_secs: req.timeout_secs,
     };
@@ -353,6 +373,107 @@ pub async fn run_cli_adapter(
         output: parsed,
         stderr,
     })
+}
+
+async fn get_all_peer_models(State(state): State<AppState>) -> Json<Value> {
+    let nodes = state.registry.all_nodes_ranked().await;
+    let local_id = state.registry.local_node_id.clone();
+    let mut results = Vec::new();
+
+    for node in nodes {
+        if node.status == NodeStatus::Offline {
+            continue;
+        }
+        if node.node_id == local_id {
+            if let Ok(m) = build_models_manifest(&state.zones.models_dir) {
+                results.push(json!({
+                    "node": node.name,
+                    "endpoint": node.endpoint,
+                    "is_local": true,
+                    "files": m.files
+                }));
+            }
+        } else {
+            let url = format!("{}/api/sync/models", node.endpoint.trim_end_matches('/'));
+            if let Ok(resp) = state
+                .http
+                .get(&url)
+                .header("X-Locail-Token", &state.config.node.mesh_token)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(m) = resp.json::<SyncManifest>().await {
+                        results.push(json!({
+                            "node": node.name,
+                            "endpoint": node.endpoint,
+                            "is_local": false,
+                            "files": m.files
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    Json(json!({ "peers": results }))
+}
+
+async fn post_pull_model(
+    State(state): State<AppState>,
+    Json(req): Json<PullModelRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let safe_name = PathBuf::from(&req.filename)
+        .file_name()
+        .map(|n| n.to_os_string())
+        .ok_or((StatusCode::BAD_REQUEST, "Invalid model filename".into()))?;
+    let dest = state.zones.models_dir.join(safe_name);
+    let bytes = pull_blob_from_peer(
+        &req.peer,
+        "models",
+        &req.blake3,
+        &dest,
+        &state.config.node.mesh_token,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "bytes": bytes,
+        "dest": dest.display().to_string()
+    })))
+}
+
+async fn post_worktree_diff(
+    State(state): State<AppState>,
+    Json(req): Json<WorktreeDiffRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let target = PathBuf::from(req.workspace.trim());
+    let allowed = state.allowed_folders.read().await;
+    if !allowed.iter().any(|p| p == &target) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Workspace must be in Granted Zone 1 Folders first".into(),
+        ));
+    }
+    let status_out = Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(&target)
+        .output()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let diff_out = Command::new("git")
+        .args(["diff"])
+        .current_dir(&target)
+        .output()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({
+        "workspace": target.display().to_string(),
+        "status": String::from_utf8_lossy(&status_out.stdout).to_string(),
+        "diff": String::from_utf8_lossy(&diff_out.stdout).chars().take(12000).collect::<String>()
+    })))
 }
 
 async fn get_models_manifest(
