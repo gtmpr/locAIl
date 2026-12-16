@@ -369,10 +369,11 @@ async function sendMessage() {
   const t0 = performance.now();
 
   try {
+    const activeWorkspace = document.getElementById('chatWorkspace').value || null;
     const resp = await fetch('/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, messages: chatHistory, stream: useStream })
+      body: JSON.stringify({ model, messages: chatHistory, stream: useStream, workspace: activeWorkspace })
     });
     const routedNode = resp.headers.get('X-Locail-Node') || model;
     metaEl.textContent = `Node: ${routedNode}`;

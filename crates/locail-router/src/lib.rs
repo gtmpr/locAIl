@@ -943,6 +943,28 @@ async fn openai_chat_completions(
         .unwrap_or("coder-fast")
         .to_string();
 
+    // Extract optional granted Zone 1 workspace path so CLI adapters run inside it
+    let requested_workspace: Option<String> = payload
+        .get("workspace")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let verified_workspace: Option<String> = if let Some(ref ws) = requested_workspace {
+        let p = PathBuf::from(ws);
+        let allowed = state.allowed_folders.read().await;
+        if allowed.iter().any(|a| a == &p) && p.is_dir() {
+            Some(ws.clone())
+        } else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("Workspace '{}' is not in Granted Zone 1 Folders", ws),
+            ));
+        }
+    } else {
+        None
+    };
+
     if requested_model == "claude" || requested_model == "agy" {
         let prompt = extract_last_user_prompt(&payload);
         let bin = if requested_model == "claude" {
@@ -950,7 +972,7 @@ async fn openai_chat_completions(
         } else {
             &state.config.cli_adapters.agy_bin
         };
-        let res = run_cli_adapter(&requested_model, bin, &prompt, None)
+        let res = run_cli_adapter(&requested_model, bin, &prompt, verified_workspace.as_deref())
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
         let text = res
@@ -977,6 +999,7 @@ async fn openai_chat_completions(
     let resolved_model = state.config.resolve_model_alias(&requested_model);
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("model".to_string(), json!(resolved_model));
+        obj.remove("workspace");
     }
 
     let target = state
