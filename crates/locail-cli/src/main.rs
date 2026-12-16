@@ -36,7 +36,11 @@ enum Commands {
     /// Write a starter locail.local.toml config file (gitignored)
     Init,
     /// Start the symmetric peer daemon, mDNS discovery, OpenAI router, and live dashboard
-    Up,
+    Up {
+        /// Do not automatically open the Studio UI in the default browser
+        #[arg(long, default_value_t = false)]
+        no_open: bool,
+    },
     /// Show live local and discovered LAN compute nodes (IDLE / BUSY / OFFLINE)
     Status,
     /// Run a command inside an ephemeral Zone 3 sandbox (deleted automatically after exit)
@@ -153,7 +157,7 @@ fn open_in_browser(url: &str) {
 async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
     let config = MeshConfig::load_or_default(cli.config.as_deref())?;
     let zones = StorageZones::resolve();
-    let command = cli.command.unwrap_or(Commands::Up);
+    let command = cli.command.unwrap_or(Commands::Up { no_open: false });
 
     match command {
         Commands::Init => {
@@ -169,7 +173,7 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
                 );
             }
         }
-        Commands::Up => {
+        Commands::Up { no_open } => {
             if auto_open_dashboard {
                 let dest = PathBuf::from("locail.local.toml");
                 if !dest.exists() {
@@ -182,7 +186,7 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
             tracing_subscriber::fmt()
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| "locail=info,info".into()),
+                        .unwrap_or_else(|_| "locail=info,mdns_sd=off,warn".into()),
                 )
                 .init();
 
@@ -218,12 +222,16 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
                 config.node.listen_addr,
                 dashboard_url
             );
-            println!("locAIl v{} is running!", env!("CARGO_PKG_VERSION"));
-            println!("Dashboard: {}", dashboard_url);
+            println!("locAIl Studio v{} is running!", env!("CARGO_PKG_VERSION"));
+            println!("Open in browser: {}", dashboard_url);
             println!("Press Ctrl+C to stop.");
 
-            if auto_open_dashboard {
-                open_in_browser(&dashboard_url);
+            if !no_open {
+                let url_to_open = dashboard_url.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    open_in_browser(&url_to_open);
+                });
             }
 
             axum::serve(listener, app).await?;

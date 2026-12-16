@@ -219,6 +219,11 @@ pub fn spawn_background_loops(registry: PeerRegistry, config: MeshConfig) {
 
 async fn run_mdns_loop(registry: PeerRegistry, config: MeshConfig) -> Result<()> {
     let mdns = ServiceDaemon::new()?;
+    // Avoid noisy IPv6 / macOS virtual peer-to-peer interface errors (e.g. nan0 / awdl0 Network is down)
+    let _ = mdns.disable_interface(mdns_sd::IfKind::IPv6);
+    for iface in ["nan0", "awdl0", "llw0"] {
+        let _ = mdns.disable_interface(iface);
+    }
     let port = config.listen_port();
     let instance_name = format!(
         "{}-{}",
