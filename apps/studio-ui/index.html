@@ -54,13 +54,14 @@
       <section id="view-chat" class="view active">
         <div class="topbar">
           <div class="topbar-left">
-            <select id="chatModel" class="select-pill">
+            <select id="chatModel" class="select-pill" onchange="updateChatReadiness()">
               <option value="coder-fast">⚡ Local GPU: coder-fast</option>
               <option value="reasoning-large">🧠 Local GPU: reasoning-large</option>
               <option value="vision-gui">👁️ Local GPU: vision-gui</option>
               <option value="claude">✦ Claude Code (claude -p)</option>
               <option value="agy">✦ Antigravity (agy -p)</option>
             </select>
+            <span id="backendStatusBadge" class="badge BUSY">Checking...</span>
             <select id="chatWorkspace" class="select-pill" onchange="loadWorkspaceInspector()">
               <option value="">No workspace attached</option>
             </select>
@@ -86,10 +87,11 @@
             </div>
 
             <div class="composer-wrap">
+              <div id="setupPromptBanner" class="setup-banner" style="display:none;"></div>
               <div id="attachedContextBar" class="attached-bar" style="display:none;"></div>
               <div class="composer">
                 <textarea id="chatInput" placeholder="Message locAIl... (Cmd/Ctrl + Enter to send)" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter')sendMessage()"></textarea>
-                <button class="btn-primary send-btn" onclick="sendMessage()">Send</button>
+                <button id="sendBtn" class="btn-primary send-btn" onclick="sendMessage()">Send</button>
               </div>
             </div>
           </div>

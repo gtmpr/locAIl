@@ -65,6 +65,82 @@ function computeFitBadge(sizeGb) {
   return `<span class="badge BIG">Exceeds idle VRAM</span>`;
 }
 
+function getLocalCliAdapters() {
+  const adapters = new Set();
+  for (const n of latestPeers) {
+    for (const c of (n.cli_adapters || [])) adapters.add(c);
+  }
+  return adapters;
+}
+
+function getReadyLlmNode() {
+  return latestPeers.find(n => n.status === 'IDLE' && n.llm_reachable) || null;
+}
+
+function selectBackend(val) {
+  document.getElementById('chatModel').value = val;
+  updateChatReadiness();
+}
+
+function goToModelHub() {
+  const btn = document.querySelector('.nav-item[data-view="models"]');
+  switchView('models', btn);
+}
+
+function updateChatReadiness() {
+  const model = document.getElementById('chatModel').value;
+  const badge = document.getElementById('backendStatusBadge');
+  const banner = document.getElementById('setupPromptBanner');
+  const sendBtn = document.getElementById('sendBtn');
+  const input = document.getElementById('chatInput');
+  const readyLlm = getReadyLlmNode();
+  const clis = getLocalCliAdapters();
+
+  if (model === 'claude' || model === 'agy') {
+    const ok = clis.has(model);
+    badge.className = 'badge ' + (ok ? 'IDLE' : 'OFFLINE');
+    badge.textContent = ok ? `Ready (${model} CLI)` : `${model} CLI not detected`;
+    if (!ok) {
+      banner.style.display = 'flex';
+      banner.innerHTML = `<span><b>${model}</b> CLI was not detected on PATH. Install it or switch to a local GPU model.</span>
+        <div style="display:flex;gap:6px;"><button class="btn-sm btn-primary" onclick="goToModelHub()">Open Model Hub →</button></div>`;
+      sendBtn.disabled = true;
+      input.placeholder = `${model} CLI not detected — configure it or switch backend above.`;
+    } else {
+      banner.style.display = 'none';
+      sendBtn.disabled = false;
+      input.placeholder = `Message ${model}... (Cmd/Ctrl + Enter to send)`;
+    }
+    return;
+  }
+
+  // Local GPU backend selected
+  if (readyLlm) {
+    badge.className = 'badge IDLE';
+    badge.textContent = `Ready on ${readyLlm.name}`;
+    banner.style.display = 'none';
+    sendBtn.disabled = false;
+    input.placeholder = `Message ${model} on ${readyLlm.name}... (Cmd/Ctrl + Enter to send)`;
+  } else {
+    badge.className = 'badge BUSY';
+    badge.textContent = 'No local LLM running';
+    const quickButtons = [
+      `<button class="btn-sm btn-primary" onclick="goToModelHub()">Download / Start Local Model →</button>`
+    ];
+    if (clis.has('claude')) {
+      quickButtons.push(`<button class="btn-sm" onclick="selectBackend('claude')">Use Claude Code</button>`);
+    }
+    if (clis.has('agy')) {
+      quickButtons.push(`<button class="btn-sm" onclick="selectBackend('agy')">Use Antigravity</button>`);
+    }
+    banner.style.display = 'flex';
+    banner.innerHTML = `<span><b>No local LLM is running yet</b> on any idle GPU. Start a model in Model Hub or switch to an installed CLI:</span>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">${quickButtons.join('')}</div>`;
+    sendBtn.disabled = true;
+    input.placeholder = 'Start a local model in Model Hub or switch to Claude/Antigravity above...';
+  }
+}
+
 async function refresh() {
   try {
     const [peersRes, gcRes, llmRes, foldersRes, tracesRes, modelsRes, dlRes, engRes] = await Promise.all([
@@ -77,6 +153,7 @@ async function refresh() {
       tracesRes.json(), modelsRes.json(), dlRes.json(), engRes.json()
     ]);
     latestPeers = peers;
+    updateChatReadiness();
 
     // Sidebar summary
     const idleCount = peers.filter(n => n.status === 'IDLE').length;
@@ -259,6 +336,11 @@ function usePrompt(text) {
 }
 
 async function sendMessage() {
+  const sendBtn = document.getElementById('sendBtn');
+  if (sendBtn && sendBtn.disabled) {
+    updateChatReadiness();
+    return;
+  }
   const input = document.getElementById('chatInput');
   const raw = input.value.trim();
   if (!raw) return;

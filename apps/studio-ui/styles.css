@@ -204,6 +204,12 @@ code { font-family: var(--mono); font-size: 12px; background: #080b0f; padding: 
   background: var(--amber-bg); border: 1px solid rgba(245,158,11,.35);
   color: #fde68a; padding: 10px 14px; border-radius: 10px; font-size: 12.5px; margin-bottom: 16px;
 }
+.setup-banner {
+  background: var(--amber-bg); border: 1px solid rgba(245,158,11,.4);
+  color: #fde68a; padding: 10px 14px; border-radius: 9px; font-size: 12.5px;
+  margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+button:disabled { opacity: 0.45; cursor: not-allowed; }
 .pill {
   display: inline-flex; align-items: center; gap: 6px; background: var(--card);
   border: 1px solid var(--border); padding: 5px 10px; border-radius: 7px; font-size: 12px; margin: 4px 6px 4px 0;
