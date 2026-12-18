@@ -385,6 +385,26 @@ function usePrompt(text) {
   document.getElementById('chatInput').focus();
 }
 
+async function shutdownDaemon() {
+  if (!confirm('Stop the locAIl background daemon and release local VRAM?')) return;
+  await fetch('/api/shutdown', { method: 'POST' });
+  document.getElementById('clusterHeadline').textContent = 'Stopped';
+  document.getElementById('clusterDot').style.background = '#ef4444';
+}
+
+async function applyProposedEdit(ws, rel, contentB64) {
+  const content = decodeURIComponent(escape(atob(contentB64)));
+  const r = await fetch('/api/workspace/apply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workspace: ws, relative_path: rel, content })
+  });
+  if (!r.ok) return alert('Apply failed: ' + await r.text());
+  await loadWorkspaceInspector();
+  await refreshInspectorDiff();
+  alert('Applied verified edit to ' + rel);
+}
+
 async function sendMessage() {
   const sendBtn = document.getElementById('sendBtn');
   if (sendBtn && sendBtn.disabled) {
@@ -396,6 +416,61 @@ async function sendMessage() {
   if (!raw) return;
   input.value = '';
   const model = document.getElementById('chatModel').value;
+  const chatMode = document.getElementById('chatMode').value;
+  const activeWorkspace = document.getElementById('chatWorkspace').value || null;
+
+  // Autonomous Agent Loop (Zone 3 Sandbox + Tool Trace + Visual Artifacts + Proposed Edits)
+  if (chatMode === 'agent') {
+    if (!activeWorkspace) {
+      alert('Select a granted Zone 1 workspace in the top bar before running Autonomous Agent mode.');
+      return;
+    }
+    const log = document.getElementById('chatLog');
+    if (chatHistory.length === 0) log.innerHTML = '';
+    log.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="msg-head"><span>You (Autonomous Goal)</span><span>${model}</span></div>${escapeHtml(raw)}</div>`);
+    const agentEl = document.createElement('div');
+    agentEl.className = 'msg assistant';
+    agentEl.innerHTML = `<div class="msg-head"><span>🤖 Autonomous Agent (Zone 3 Sandbox)</span><span>Running tool loop...</span></div><div class="msg-body">Cloning workspace via APFS/reflink and executing autonomous steps...</div>`;
+    log.appendChild(agentEl);
+    log.scrollTop = log.scrollHeight;
+
+    try {
+      const resp = await fetch('/api/agent/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ goal: raw, workspace: activeWorkspace, model, max_steps: 6 })
+      });
+      if (!resp.ok) {
+        agentEl.querySelector('.msg-body').innerHTML = `<span style="color:var(--red)">${escapeHtml(await resp.text())}</span>`;
+        return;
+      }
+      const res = await resp.json();
+      const stepsHtml = (res.steps || []).map(s =>
+        `<details style="margin:6px 0;"><summary class="meta" style="cursor:pointer;"><b>Step ${s.step}:</b> <code>${escapeHtml(s.tool)}</code> ${escapeHtml(JSON.stringify(s.args))}</summary><pre class="code-box" style="margin-top:4px;">${escapeHtml(s.output_preview)}</pre></details>`
+      ).join('');
+      const artifactsHtml = (res.artifacts || []).length
+        ? `<div style="margin-top:10px;"><div class="meta" style="margin-bottom:6px;"><b>Captured Visual Artifacts (Screenshots / Plots):</b></div><div style="display:flex;gap:10px;flex-wrap:wrap;">` +
+          res.artifacts.map(a => `<a href="${a.url}" target="_blank"><img src="${a.url}" alt="${escapeHtml(a.filename)}" style="max-width:260px;max-height:180px;border-radius:8px;border:1px solid var(--border);" /></a>`).join('') +
+          `</div></div>`
+        : '';
+      const editsHtml = (res.proposed_edits || []).length
+        ? `<div style="margin-top:10px;"><div class="meta" style="margin-bottom:6px;"><b>Proposed Edits (Sandbox Verified — Zone 1 untouched until you click Apply):</b></div>` +
+          res.proposed_edits.map(e => {
+            const b64 = btoa(unescape(encodeURIComponent(e.content)));
+            const escWs = activeWorkspace.replace(/'/g, "\\'");
+            const escRel = e.relative_path.replace(/'/g, "\\'");
+            return `<div class="row" style="padding:6px 8px;background:#0a0e14;border:1px solid var(--border);border-radius:7px;margin-bottom:6px;"><code>${escapeHtml(e.relative_path)}</code><button class="btn-sm btn-primary" onclick="applyProposedEdit('${escWs}','${escRel}','${b64}')">Apply to Zone 1</button></div>`;
+          }).join('') + `</div>`
+        : '';
+      agentEl.querySelector('.msg-head').innerHTML = `<span>🤖 Autonomous Agent · Node: ${escapeHtml(res.routed_node)}</span><span>${(res.steps || []).length} steps · Sandbox cleaned: ${res.sandbox_cleaned_up}</span>`;
+      agentEl.querySelector('.msg-body').innerHTML = `${renderMarkdown(res.summary)}${stepsHtml}${artifactsHtml}${editsHtml}`;
+      chatHistory.push({ role: 'user', content: raw }, { role: 'assistant', content: res.summary });
+    } catch (e) {
+      agentEl.querySelector('.msg-body').innerHTML = `<span style="color:var(--red)">${escapeHtml(String(e))}</span>`;
+    }
+    log.scrollTop = log.scrollHeight;
+    return;
+  }
 
   const fullContent = attachedContext
     ? `File: ${attachedContext.path}\n\`\`\`\n${attachedContext.content}\n\`\`\`\n\n${raw}`

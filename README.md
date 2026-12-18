@@ -6,10 +6,12 @@ Designed for developers with heterogeneous personal hardware (e.g., an Apple Sil
 
 ---
 
-## Status: What's Done (v0.7.0 — locAIl Studio)
+## Status: What's Done (v0.9.0 — locAIl Studio)
 
 | Component | Status | Details |
 | :--- | :---: | :--- |
+| **Native macOS `locAIl.app` DMG & Singleton Controls (v0.8)** | Done | `locail-macos-arm64.dmg` now ships a real draggable **`locAIl.app`** + `/Applications` shortcut (runs silently without a Terminal window), cross-platform singleton check (re-opening focuses Studio UI instead of port-bind errors), `locail stop`, and in-UI **Quit Daemon**. |
+| **Local Autonomous Agent Loop & Visual Artifacts (v0.9)** | Done | Toggle **Autonomous Agent (Zone 3 Sandbox)** in Chat (`/api/agent/run`): local GPUs run a multi-step `list_files` → `read_file` → `write_file` → `run_command` → `finish` loop inside a delete-after-use sandbox, harvest newly generated **Playwright screenshots & Python/matplotlib plots** inline (`/api/artifacts/*`), and present verified **Proposed Edits** with one-click **Apply to Zone 1**. |
 | **Zero-Setup Engine Auto-Installer** | Done | One-click **Auto-Install llama.cpp** right from the Model Hub banner — downloads the matching CUDA/Metal/Linux `llama-server` & `rpc-server` release into Zone 2 (`~/.cache/locail/bin/`) with zero global PATH pollution. |
 | **Built-in Vibe-Coding Edit / Apply Loop** | Done | Every code block in Chat has an **Apply to File** button (`/api/workspace/apply`) with optional **Zone 3 ephemeral pre-flight test verification** (only writes to Zone 1 if the sandbox test passes) + automatic Git Diff refresh. |
 | **Modular Studio Desktop UI (`apps/studio-ui/`)** | Done | Built from scratch (100% MIT / Apache-2.0) with a left-rail desktop layout, smart readiness guard when no local LLM is running, persistent granted Zone 1 folders, clickable File Tree + Code Preview + Attach to Chat + Inline Git Diff. |

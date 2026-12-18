@@ -44,6 +44,8 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_open: bool,
     },
+    /// Cleanly stop a backgrounded locAIl daemon on this machine
+    Stop,
     /// Show live local and discovered LAN compute nodes (IDLE / BUSY / OFFLINE)
     Status,
     /// Run a command inside an ephemeral Zone 3 sandbox (deleted automatically after exit)
@@ -176,7 +178,30 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
                 );
             }
         }
+        Commands::Stop => {
+            let url = format!("http://127.0.0.1:{}/api/shutdown", config.listen_port());
+            match reqwest::Client::new().post(&url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    println!("Stopped locAIl daemon cleanly.");
+                }
+                _ => {
+                    println!("No running locAIl daemon found on port {}.", config.listen_port());
+                }
+            }
+        }
         Commands::Up { no_open } => {
+            let dashboard_url = format!("http://127.0.0.1:{}", config.listen_port());
+            // Singleton check: if locAIl is already running, just open Studio UI instead of failing to bind
+            if let Ok(resp) = reqwest::get(format!("{}/health", dashboard_url)).await {
+                if resp.status().is_success() {
+                    println!("locAIl is already running at {}", dashboard_url);
+                    if !no_open {
+                        open_in_browser(&dashboard_url);
+                    }
+                    return Ok(());
+                }
+            }
+
             if auto_open_dashboard {
                 let dest = PathBuf::from("locail.local.toml");
                 if !dest.exists() {

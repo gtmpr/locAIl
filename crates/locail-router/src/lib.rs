@@ -1,7 +1,9 @@
+pub mod agent;
 pub mod downloads;
 pub mod engine;
 pub mod supervisor;
 
+use agent::{run_autonomous_agent, AgentRunRequest};
 use locail_core::{MeshConfig, NodeInfo, NodeStatus, StorageZones};
 use locail_sandbox::{
     gc_audit, gc_sweep, run_ephemeral, run_ephemeral_test, EphemeralRunRequest,
@@ -174,6 +176,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/assets/styles.css", get(serve_css))
         .route("/assets/app.js", get(serve_js))
         .route("/health", get(health))
+        .route("/api/shutdown", post(post_shutdown))
+        .route("/api/agent/run", post(post_agent_run))
+        .route("/api/artifacts/:run_id/:filename", get(get_artifact_file))
         .route("/api/engine/status", get(get_engine_status))
         .route("/api/engine/install", post(post_engine_install))
         .route("/api/status", get(local_status))
@@ -414,6 +419,67 @@ async fn get_workspace_file(
 
 async fn health() -> impl IntoResponse {
     Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
+}
+
+async fn post_shutdown(State(state): State<AppState>) -> impl IntoResponse {
+    let sup = state.supervisor.clone();
+    tokio::spawn(async move {
+        sup.evict_all_vram().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        std::process::exit(0);
+    });
+    Json(json!({ "ok": true, "message": "Shutting down locAIl daemon..." }))
+}
+
+async fn post_agent_run(
+    State(state): State<AppState>,
+    Json(req): Json<AgentRunRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    {
+        let allowed = state.allowed_folders.read().await;
+        if !allowed.iter().any(|p| p == &req.workspace) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Workspace must be in Granted Zone 1 Folders before running Autonomous Agent".into(),
+            ));
+        }
+    }
+    let res = run_autonomous_agent(&state.config, &state.registry, &state.zones, &state.http, &req)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+}
+
+async fn get_artifact_file(
+    State(state): State<AppState>,
+    Path((run_id, filename)): Path<(String, String)>,
+) -> Result<Response, (StatusCode, String)> {
+    if run_id.contains("..") || filename.contains("..") || filename.contains('/') {
+        return Err((StatusCode::BAD_REQUEST, "Invalid artifact path".into()));
+    }
+    let path = state
+        .zones
+        .cache_root
+        .join("artifacts")
+        .join(&run_id)
+        .join(&filename);
+    let data = tokio::fs::read(&path)
+        .await
+        .map_err(|_| (StatusCode::NOT_FOUND, "Artifact not found".into()))?;
+    let mime = if filename.ends_with(".svg") {
+        "image/svg+xml"
+    } else if filename.ends_with(".jpg") || filename.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if filename.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "image/png"
+    };
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", mime)
+        .body(Body::from(data))
+        .unwrap())
 }
 
 async fn local_status(State(state): State<AppState>) -> Json<NodeInfo> {

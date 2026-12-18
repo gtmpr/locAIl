@@ -44,6 +44,7 @@
           </div>
           <div class="cluster-card-meta" id="clusterMeta">0 GB idle VRAM</div>
           <div class="cluster-card-meta" id="llmMiniStatus" style="margin-top:4px;">LLM: Stopped</div>
+          <button class="btn-sm btn-ghost" style="width:100%;margin-top:8px;" onclick="shutdownDaemon()">Quit locAIl Daemon</button>
         </div>
       </div>
     </aside>
@@ -54,6 +55,10 @@
       <section id="view-chat" class="view active">
         <div class="topbar">
           <div class="topbar-left">
+            <select id="chatMode" class="select-pill" onchange="updateChatReadiness()">
+              <option value="chat">💬 Chat Mode</option>
+              <option value="agent">🤖 Autonomous Agent (Zone 3 Sandbox)</option>
+            </select>
             <select id="chatModel" class="select-pill" onchange="updateChatReadiness()">
               <option value="coder-fast">⚡ Local GPU: coder-fast</option>
               <option value="reasoning-large">🧠 Local GPU: reasoning-large</option>

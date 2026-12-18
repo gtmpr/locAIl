@@ -37,13 +37,13 @@ jobs:
       - name: Build release binary
         run: cargo build --release --bin locail
 
-      - name: Package macOS DMG
+      - name: Package macOS .app DMG
         if: runner.os == 'macOS'
         run: |
-          mkdir -p dist stage
-          cp target/release/locail config.example.toml .locailignore README.md LICENSE stage/
-          hdiutil create -volname "locAIl" -srcfolder stage -ov -format UDZO dist/locail-macos-arm64.dmg
-          rm -rf stage
+          chmod +x scripts/package-macos-dmg.sh
+          ./scripts/package-macos-dmg.sh target/release/locail dist/locail-macos-arm64.dmg
+          hdiutil create -volname "locAIl" -srcfolder /tmp/locail-app-stage -ov -format UDZO dist/locail-macos-arm64.dmg
+          rm -rf /tmp/locail-app-stage
 
       - name: Package Windows EXE
         if: runner.os == 'Windows'
