@@ -1,10 +1,11 @@
 pub mod downloads;
+pub mod engine;
 pub mod supervisor;
 
 use locail_core::{MeshConfig, NodeInfo, NodeStatus, StorageZones};
 use locail_sandbox::{
     gc_audit, gc_sweep, run_ephemeral, run_ephemeral_test, EphemeralRunRequest,
-    EphemeralTestRequest,
+    EphemeralSandbox, EphemeralTestRequest,
 };
 use locail_sync::{build_folder_manifest, build_models_manifest, pull_blob_from_peer, SyncManifest};
 use locail_telemetry::PeerRegistry;
@@ -16,6 +17,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use downloads::{search_hf_gguf, DownloadManager};
+use engine::EngineManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -38,8 +40,18 @@ pub struct AppState {
     pub zones: StorageZones,
     pub supervisor: LlmSupervisor,
     pub downloads: DownloadManager,
+    pub engine: EngineManager,
     pub allowed_folders: Arc<RwLock<Vec<PathBuf>>>,
     pub http: reqwest::Client,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApplyWorkspaceFileRequest {
+    pub workspace: String,
+    pub relative_path: String,
+    pub content: String,
+    #[serde(default)]
+    pub test_command: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,6 +175,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/assets/app.js", get(serve_js))
         .route("/health", get(health))
         .route("/api/engine/status", get(get_engine_status))
+        .route("/api/engine/install", post(post_engine_install))
         .route("/api/status", get(local_status))
         .route("/api/peers", get(all_peers))
         .route("/api/gc", get(get_gc_audit))
@@ -171,6 +184,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/folders/remove", post(post_remove_folder))
         .route("/api/workspace/tree", get(get_workspace_tree))
         .route("/api/workspace/file", get(get_workspace_file))
+        .route("/api/workspace/apply", post(post_workspace_apply))
         .route("/api/traces", get(get_failure_traces))
         .route("/api/exec", post(post_ephemeral_exec))
         .route("/api/dispatch/exec", post(post_dispatch_exec))
@@ -222,21 +236,9 @@ async fn serve_js() -> impl IntoResponse {
 }
 
 async fn get_engine_status(State(state): State<AppState>) -> Json<Value> {
-    let probe = if cfg!(target_os = "windows") {
-        "where"
-    } else {
-        "which"
-    };
-    let llama_ok = std::process::Command::new(probe)
-        .arg(&state.config.llm.llama_server_bin)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    let rpc_ok = std::process::Command::new(probe)
-        .arg(&state.config.llm.rpc_server_bin)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let llama_resolved = state.engine.resolve_binary(&state.config.llm.llama_server_bin);
+    let rpc_resolved = state.engine.resolve_binary(&state.config.llm.rpc_server_bin);
+    let install_state = state.engine.install_state().await;
     let exe_path = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "locail".to_string());
@@ -245,13 +247,117 @@ async fn get_engine_status(State(state): State<AppState>) -> Json<Value> {
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "version": env!("CARGO_PKG_VERSION"),
-        "llama_server_installed": llama_ok,
-        "rpc_server_installed": rpc_ok,
-        "llama_server_bin": state.config.llm.llama_server_bin,
-        "rpc_server_bin": state.config.llm.rpc_server_bin,
+        "llama_server_installed": llama_resolved.is_some(),
+        "rpc_server_installed": rpc_resolved.is_some(),
+        "llama_server_bin": llama_resolved.unwrap_or_else(|| state.config.llm.llama_server_bin.clone()),
+        "rpc_server_bin": rpc_resolved.unwrap_or_else(|| state.config.llm.rpc_server_bin.clone()),
+        "install_state": install_state,
         "exe_path": exe_path,
         "openai_base_url": format!("http://127.0.0.1:{}/v1", state.config.listen_port())
     }))
+}
+
+async fn post_engine_install(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let local = state.registry.local.read().await.clone();
+    let has_nvidia = local.gpus.iter().any(|g| g.vendor == "nvidia");
+    let st = state
+        .engine
+        .start_auto_install(state.http.clone(), has_nvidia)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::to_value(st).unwrap_or_default()))
+}
+
+/// Applies a proposed file edit to a granted Zone 1 workspace.
+/// If `test_command` is provided, verifies the edit in an ephemeral Zone 3 sandbox first
+/// and only writes to Zone 1 if the test passes!
+async fn post_workspace_apply(
+    State(state): State<AppState>,
+    Json(req): Json<ApplyWorkspaceFileRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let root = PathBuf::from(req.workspace.trim());
+    {
+        let allowed = state.allowed_folders.read().await;
+        if !allowed.iter().any(|p| p == &root) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Workspace must be in Granted Zone 1 Folders".into(),
+            ));
+        }
+    }
+    let rel = req.relative_path.trim().trim_start_matches('/');
+    if rel.is_empty() || rel.contains("..") {
+        return Err((StatusCode::BAD_REQUEST, "Invalid relative_path".into()));
+    }
+
+    // Optional Zone 3 sandbox pre-flight test before touching Zone 1
+    if let Some(ref test_cmd) = req.test_command {
+        if !test_cmd.trim().is_empty() {
+            let mut sb = EphemeralSandbox::create(&state.zones, Some(&root), true)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let sb_file = sb.root.join(rel);
+            if let Some(parent) = sb_file.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            tokio::fs::write(&sb_file, &req.content)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+            let mut cmd = if cfg!(target_os = "windows") {
+                let mut c = Command::new("cmd");
+                c.args(["/C", test_cmd]);
+                c
+            } else {
+                let mut c = Command::new("sh");
+                c.args(["-c", test_cmd]);
+                c
+            };
+            cmd.current_dir(&sb.root);
+            let out = cmd
+                .output()
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let cleaned = sb.cleanup_now();
+            if !out.status.success() {
+                return Ok(Json(json!({
+                    "applied": false,
+                    "sandbox_verified": false,
+                    "sandbox_cleaned_up": cleaned,
+                    "exit_code": out.status.code().unwrap_or(-1),
+                    "stdout": String::from_utf8_lossy(&out.stdout).to_string(),
+                    "stderr": String::from_utf8_lossy(&out.stderr).to_string()
+                })));
+            }
+        }
+    }
+
+    let dest = root.join(rel);
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    tokio::fs::write(&dest, &req.content)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let diff_out = Command::new("git")
+        .args(["diff", "--", rel])
+        .current_dir(&root)
+        .output()
+        .await
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).chars().take(8000).collect::<String>())
+        .unwrap_or_default();
+
+    Ok(Json(json!({
+        "applied": true,
+        "path": dest.display().to_string(),
+        "relative_path": rel,
+        "diff": diff_out
+    })))
 }
 
 async fn get_workspace_tree(
@@ -438,9 +544,13 @@ async fn post_llm_start(
             req.model_path = in_zone4.display().to_string();
         }
     }
+    let llama_bin = state
+        .engine
+        .resolve_binary(&state.config.llm.llama_server_bin)
+        .unwrap_or_else(|| state.config.llm.llama_server_bin.clone());
     let st = state
         .supervisor
-        .start_llm(&state.config.llm.llama_server_bin, req)
+        .start_llm(&llama_bin, req)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::to_value(st).unwrap_or_default()))
@@ -455,12 +565,13 @@ async fn post_llm_stop(State(state): State<AppState>) -> Json<Value> {
 async fn post_rpc_start(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    let rpc_bin = state
+        .engine
+        .resolve_binary(&state.config.llm.rpc_server_bin)
+        .unwrap_or_else(|| state.config.llm.rpc_server_bin.clone());
     let st = state
         .supervisor
-        .start_rpc_worker(
-            &state.config.llm.rpc_server_bin,
-            state.config.llm.rpc_port,
-        )
+        .start_rpc_worker(&rpc_bin, state.config.llm.rpc_port)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::to_value(st).unwrap_or_default()))
@@ -519,10 +630,14 @@ async fn post_pool_start(
         }
     };
 
+    let llama_bin = state
+        .engine
+        .resolve_binary(&state.config.llm.llama_server_bin)
+        .unwrap_or_else(|| state.config.llm.llama_server_bin.clone());
     let llm_status = state
         .supervisor
         .start_llm(
-            &state.config.llm.llama_server_bin,
+            &llama_bin,
             StartLlmRequest {
                 model_path: resolved_path,
                 port: 8080,
@@ -821,6 +936,7 @@ async fn post_add_folder(
         guard.push(path);
     }
     let folders: Vec<String> = guard.iter().map(|p| p.display().to_string()).collect();
+    persist_allowed_folders(&state.zones.cache_root, &folders);
     Ok(Json(json!({ "folders": folders })))
 }
 
@@ -832,7 +948,31 @@ async fn post_remove_folder(
     let mut guard = state.allowed_folders.write().await;
     guard.retain(|p| p != &target);
     let folders: Vec<String> = guard.iter().map(|p| p.display().to_string()).collect();
+    persist_allowed_folders(&state.zones.cache_root, &folders);
     Json(json!({ "folders": folders }))
+}
+
+fn persist_allowed_folders(cache_root: &std::path::Path, folders: &[String]) {
+    let file = cache_root.join("folders.json");
+    if let Ok(raw) = serde_json::to_string_pretty(folders) {
+        let _ = std::fs::write(file, raw);
+    }
+}
+
+pub fn load_persisted_folders(cache_root: &std::path::Path, configured: &[PathBuf]) -> Vec<PathBuf> {
+    let mut list = configured.to_vec();
+    let file = cache_root.join("folders.json");
+    if let Ok(raw) = std::fs::read_to_string(file) {
+        if let Ok(saved) = serde_json::from_str::<Vec<String>>(&raw) {
+            for s in saved {
+                let p = PathBuf::from(s);
+                if p.is_dir() && !list.contains(&p) {
+                    list.push(p);
+                }
+            }
+        }
+    }
+    list
 }
 
 async fn get_failure_traces(State(state): State<AppState>) -> Json<Value> {

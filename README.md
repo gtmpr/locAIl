@@ -6,11 +6,13 @@ Designed for developers with heterogeneous personal hardware (e.g., an Apple Sil
 
 ---
 
-## Status: What's Done (v0.6.0 — locAIl Studio)
+## Status: What's Done (v0.7.0 — locAIl Studio)
 
 | Component | Status | Details |
 | :--- | :---: | :--- |
-| **Modular Studio Desktop UI (`apps/studio-ui/`)** | Done | Built from scratch (100% MIT / Apache-2.0) with a left-rail desktop layout: **Chat & Vibe Code** (SSE streaming, Markdown/code copy, clickable Zone 1 File Tree + Code Preview + Attach to Chat + Inline Git Diff), **Model Hub**, **Compute Mesh**, **Sandboxes & Tests**, and **Storage & Connect**. |
+| **Zero-Setup Engine Auto-Installer** | Done | One-click **Auto-Install llama.cpp** right from the Model Hub banner — downloads the matching CUDA/Metal/Linux `llama-server` & `rpc-server` release into Zone 2 (`~/.cache/locail/bin/`) with zero global PATH pollution. |
+| **Built-in Vibe-Coding Edit / Apply Loop** | Done | Every code block in Chat has an **Apply to File** button (`/api/workspace/apply`) with optional **Zone 3 ephemeral pre-flight test verification** (only writes to Zone 1 if the sandbox test passes) + automatic Git Diff refresh. |
+| **Modular Studio Desktop UI (`apps/studio-ui/`)** | Done | Built from scratch (100% MIT / Apache-2.0) with a left-rail desktop layout, smart readiness guard when no local LLM is running, persistent granted Zone 1 folders, clickable File Tree + Code Preview + Attach to Chat + Inline Git Diff. |
 | **Hugging Face GGUF Search, Fit Badges & Live Downloader** | Done | Search HF Hub GGUF models with live **Hardware Fit Badges** (*Fits on node* vs *Needs Pool*), engine readiness banner, and streaming downloads into Zone 4 with real-time progress bar & MB/s (`/api/hf/*`). |
 | **One-Click "Pool All Idle GPUs"** | Done | Auto-starts `rpc-server` on every IDLE LAN peer (skipping BUSY gaming PCs) and launches `llama-server --rpc ...` in one click (`/api/pool/start`, `/api/pool/stop`). |
 | **Symmetric Peer Daemon (`locail` / `locail up`)** | Done | Single ~10 MB Rust binary; double-clicking auto-creates config, starts the daemon, and opens `http://127.0.0.1:7777`. |

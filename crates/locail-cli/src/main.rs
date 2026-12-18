@@ -1,8 +1,11 @@
 use locail_core::{MeshConfig, NodeInfo, StorageZones};
 use locail_mcp::run_stdio_mcp;
 use locail_router::downloads::DownloadManager;
+use locail_router::engine::EngineManager;
 use locail_router::supervisor::LlmSupervisor;
-use locail_router::{build_router, spawn_busy_eviction_watcher, AppState};
+use locail_router::{
+    build_router, load_persisted_folders, spawn_busy_eviction_watcher, AppState,
+};
 use locail_sandbox::{
     gc_audit, gc_sweep, run_ephemeral, run_ephemeral_test, EphemeralRunRequest,
     EphemeralTestRequest, TestTarget,
@@ -202,15 +205,17 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
                 config.telemetry.poll_interval_secs,
             );
 
+            let persisted_folders =
+                load_persisted_folders(&zones.cache_root, &config.storage.allowed_folders);
+            let engine = EngineManager::new(&zones.cache_root);
             let state = AppState {
                 config: Arc::new(config.clone()),
                 registry,
                 zones,
                 supervisor,
                 downloads: DownloadManager::new(),
-                allowed_folders: Arc::new(tokio::sync::RwLock::new(
-                    config.storage.allowed_folders.clone(),
-                )),
+                engine,
+                allowed_folders: Arc::new(tokio::sync::RwLock::new(persisted_folders)),
                 http: reqwest::Client::new(),
             };
             let app = build_router(state);

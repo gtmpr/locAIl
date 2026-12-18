@@ -40,13 +40,56 @@ function renderMarkdown(md) {
       const nl = p.indexOf('\n');
       const code = nl >= 0 ? p.slice(nl + 1) : p;
       const cid = 'cb_' + Math.random().toString(36).slice(2, 9);
-      return `<div class="code-block-wrap"><button class="code-copy-btn btn-sm" onclick="copyEl('${cid}')">Copy</button><pre id="${cid}" class="code-box">${escapeHtml(code)}</pre></div>`;
+      return `<div class="code-block-wrap">
+        <div style="position:absolute;top:6px;right:6px;display:flex;gap:5px;">
+          <button class="btn-sm" onclick="copyEl('${cid}')">Copy</button>
+          <button class="btn-sm btn-primary" onclick="applyCodeBlock('${cid}')">Apply to File</button>
+        </div>
+        <pre id="${cid}" class="code-box">${escapeHtml(code)}</pre>
+      </div>`;
     }
     return escapeHtml(p)
       .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
       .replace(/`([^`]+)`/g, '<code>$1</code>')
       .replace(/\n/g, '<br/>');
   }).join('');
+}
+
+async function applyCodeBlock(cid) {
+  const ws = document.getElementById('chatWorkspace').value;
+  if (!ws) return alert('Select a granted Zone 1 workspace in the top bar first.');
+  const el = document.getElementById(cid);
+  if (!el) return;
+  const defaultPath = currentPreviewFile ? currentPreviewFile.path : '';
+  const rel = prompt('Target relative file path inside workspace:', defaultPath);
+  if (!rel || !rel.trim()) return;
+  const testCmd = prompt('Optional Zone 3 pre-flight test command (leave blank to apply directly):', '') || null;
+
+  const r = await fetch('/api/workspace/apply', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      workspace: ws,
+      relative_path: rel.trim(),
+      content: el.textContent || '',
+      test_command: testCmd && testCmd.trim() ? testCmd.trim() : null
+    })
+  });
+  if (!r.ok) return alert('Apply failed: ' + await r.text());
+  const res = await r.json();
+  if (!res.applied) {
+    alert(`Pre-flight Zone 3 test failed (exit ${res.exit_code}). Zone 1 file was NOT modified.\n\n${res.stderr || res.stdout}`);
+    return;
+  }
+  await loadWorkspaceInspector();
+  await refreshInspectorDiff();
+  alert(`Applied to ${res.relative_path}! Check the Git Diff tab on the right.`);
+}
+
+async function installEngine() {
+  const r = await fetch('/api/engine/install', { method: 'POST' });
+  if (!r.ok) alert('Engine install failed: ' + await r.text());
+  await refresh();
 }
 
 function copyEl(id) {
@@ -167,14 +210,21 @@ async function refresh() {
       ? `LLM: Running (pid ${llm.llm_pid})`
       : (llm.rpc_worker_running ? `RPC Worker: :${llm.rpc_worker_port}` : 'LLM: Idle');
 
-    // Engine readiness banner
+    // Engine readiness banner with one-click auto-installer
     const banner = document.getElementById('engineBanner');
+    const ist = eng.install_state || {};
     if (!eng.llama_server_installed) {
       banner.style.display = 'block';
-      const hint = eng.os === 'macos'
-        ? 'brew install llama.cpp'
-        : (eng.os === 'windows' ? 'Download llama.cpp CUDA release from github.com/ggml-org/llama.cpp/releases and add to PATH' : 'Install llama.cpp and add llama-server to PATH');
-      banner.innerHTML = `<b>Local inference engine not detected on PATH:</b> <code>${eng.llama_server_bin}</code>. Install via <code>${hint}</code> (or route to another LAN peer or Claude/Antigravity).`;
+      if (ist.status === 'downloading' || ist.status === 'extracting') {
+        banner.innerHTML = `<div class="row" style="margin:0;">
+          <span><b>Installing llama.cpp (${ist.asset_name || 'fetching release'})...</b> ${ist.status} (${ist.pct || 0}%)</span>
+        </div>`;
+      } else {
+        banner.innerHTML = `<div class="row" style="margin:0;">
+          <span><b>Local inference engine (<code>llama-server</code>) not detected.</b> Auto-install official CUDA/Metal binaries into Zone 2 (<code>~/.cache/locail/bin</code>)${ist.error ? ' — Error: ' + escapeHtml(ist.error) : ''}</span>
+          <button class="btn-sm btn-primary" onclick="installEngine()">⚡ Auto-Install llama.cpp</button>
+        </div>`;
+      }
     } else {
       banner.style.display = 'none';
     }
