@@ -1,4 +1,5 @@
 let latestPeers = [];
+let latestDetectedAgents = [];
 let chatHistory = [];
 let currentPreviewFile = null;
 let attachedContext = null;
@@ -167,6 +168,31 @@ function goToModelHub() {
   switchView('models', btn);
 }
 
+function populateDynamicBackends(agentsData) {
+  const sel = document.getElementById('chatModel');
+  const prev = sel.value;
+  const caps = (agentsData && agentsData.local_capabilities) || ['coder-fast'];
+  const agents = (agentsData && agentsData.agents) || [];
+  latestDetectedAgents = agents;
+
+  const runnableAgents = agents.filter(a => a.runnable_via_chat);
+  let html = '';
+  for (const c of caps) {
+    html += `<option value="${escapeHtml(c)}">Local GPU · ${escapeHtml(c)}</option>`;
+  }
+  for (const a of runnableAgents) {
+    html += `<option value="${escapeHtml(a.id)}">${escapeHtml(a.label)} (${escapeHtml(a.id)})</option>`;
+  }
+  sel.innerHTML = html;
+  if (Array.from(sel.options).some(o => o.value === prev)) {
+    sel.value = prev;
+  }
+}
+
+function isDetectedCliModel(modelId) {
+  return latestDetectedAgents.some(a => a.id === modelId && a.runnable_via_chat);
+}
+
 function updateChatReadiness() {
   const model = document.getElementById('chatModel').value;
   const badge = document.getElementById('backendStatusBadge');
@@ -174,33 +200,25 @@ function updateChatReadiness() {
   const sendBtn = document.getElementById('sendBtn');
   const input = document.getElementById('chatInput');
   const readyLlm = getReadyLlmNode();
-  const clis = getLocalCliAdapters();
+  const runnableClis = latestDetectedAgents.filter(a => a.runnable_via_chat);
+  const isCli = isDetectedCliModel(model);
 
-  if (chatMode === 'agent' && (model === 'claude' || model === 'agy')) {
+  if (chatMode === 'agent' && isCli) {
     badge.className = 'badge BUSY';
     badge.textContent = 'Select a Local GPU model for Agent mode';
     banner.style.display = 'flex';
-    banner.innerHTML = `<span><b>Autonomous Agent (Zone 3)</b> runs on local GPU models. Switch to <b>Chat</b> for Claude/Antigravity, or pick a local GPU model.</span>
+    banner.innerHTML = `<span><b>Autonomous Agent (Zone 3)</b> runs on local GPU models. Switch to <b>Chat</b> for ${escapeHtml(model)}, or pick a local GPU model.</span>
       <button class="btn-sm btn-primary" onclick="setChatMode('chat')">Switch to Chat</button>`;
     sendBtn.disabled = true;
     return;
   }
 
-  if (model === 'claude' || model === 'agy') {
-    const ok = clis.has(model);
-    badge.className = 'badge ' + (ok ? 'IDLE' : 'OFFLINE');
-    badge.textContent = ok ? `Ready (${model})` : `${model} not found`;
-    if (!ok) {
-      banner.style.display = 'flex';
-      banner.innerHTML = `<span><b>${model}</b> CLI was not detected on PATH. Start a local GPU model in Model Hub or configure the CLI.</span>
-        <button class="btn-sm btn-primary" onclick="goToModelHub()">Open Model Hub →</button>`;
-      sendBtn.disabled = true;
-      input.placeholder = `${model} not detected — open Model Hub or switch backend above.`;
-    } else {
-      banner.style.display = 'none';
-      sendBtn.disabled = false;
-      input.placeholder = `Message ${model}... (⌘/Ctrl + Enter to send)`;
-    }
+  if (isCli) {
+    badge.className = 'badge IDLE';
+    badge.textContent = `Ready (${model})`;
+    banner.style.display = 'none';
+    sendBtn.disabled = false;
+    input.placeholder = `Message ${model}... (⌘/Ctrl + Enter to send)`;
     return;
   }
 
@@ -218,13 +236,14 @@ function updateChatReadiness() {
     const quickButtons = [
       `<button class="btn-sm btn-primary" onclick="goToModelHub()">Download / Start Model →</button>`
     ];
-    if (clis.has('claude')) quickButtons.push(`<button class="btn-sm" onclick="setChatMode('chat');selectBackend('claude')">Use Claude Code</button>`);
-    if (clis.has('agy')) quickButtons.push(`<button class="btn-sm" onclick="setChatMode('chat');selectBackend('agy')">Use Antigravity</button>`);
+    for (const a of runnableClis) {
+      quickButtons.push(`<button class="btn-sm" onclick="setChatMode('chat');selectBackend('${escapeHtml(a.id)}')">Use ${escapeHtml(a.label)}</button>`);
+    }
     banner.style.display = 'flex';
-    banner.innerHTML = `<span><b>No local LLM is running yet.</b> Launch one in Model Hub or switch to an installed CLI:</span>
+    banner.innerHTML = `<span><b>No local LLM is running yet.</b> Launch one in Model Hub or switch to a detected local agent:</span>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">${quickButtons.join('')}</div>`;
     sendBtn.disabled = true;
-    input.placeholder = 'Start a local model in Model Hub or switch to Claude / Antigravity above...';
+    input.placeholder = 'Start a local model in Model Hub or pick a detected agent above...';
   }
 }
 
@@ -244,25 +263,37 @@ function closeFolderBrowser() {
 
 async function browseDir(path) {
   const listEl = document.getElementById('fbDirList');
-  listEl.innerHTML = '<div class="meta" style="padding:8px;">Loading...</div>';
-  const url = path ? '/api/fs/browse?path=' + encodeURIComponent(path) : '/api/fs/browse';
-  const r = await fetch(url);
-  if (!r.ok) {
-    listEl.innerHTML = `<div class="meta" style="color:var(--red);padding:8px;">${escapeHtml(await r.text())}</div>`;
-    return;
+  listEl.innerHTML = '<div class="meta" style="padding:8px;">Loading folders...</div>';
+  try {
+    const url = path ? '/api/fs/browse?path=' + encodeURIComponent(path) : '/api/fs/browse';
+    const r = await fetch(url);
+    if (!r.ok) {
+      const errTxt = await r.text();
+      listEl.innerHTML = `<div class="meta" style="color:var(--red);padding:8px;">Error (${r.status}): ${escapeHtml(errTxt || 'Make sure you restarted the latest locAIl.app daemon.')}</div>`;
+      return;
+    }
+    const d = await r.json();
+    fbCurrent = d.current;
+    fbParent = d.parent;
+    document.getElementById('fbCurrentPath').textContent = d.current;
+    document.getElementById('fbUpBtn').disabled = !d.parent;
+
+    const qd = d.quick_dirs || [];
+    document.getElementById('fbQuickDirs').innerHTML = qd.map(q => {
+      const esc = q.path.replace(/'/g, "\\'");
+      return `<button class="chip" onclick="browseDir('${esc}')">${escapeHtml(q.label)}</button>`;
+    }).join('');
+
+    const dirs = d.directories || [];
+    listEl.innerHTML = dirs.length
+      ? dirs.map(dir => {
+          const esc = dir.path.replace(/'/g, "\\'");
+          return `<div class="file-row" onclick="browseDir('${esc}')"><span>${escapeHtml(dir.name)}</span><span class="meta">Open →</span></div>`;
+        }).join('')
+      : '<div class="meta" style="padding:8px;">No subfolders here. Click "Grant This Folder" to select this directory.</div>';
+  } catch (e) {
+    listEl.innerHTML = `<div class="meta" style="color:var(--red);padding:8px;">Could not reach locAIl daemon: ${escapeHtml(String(e))}</div>`;
   }
-  const d = await r.json();
-  fbCurrent = d.current;
-  fbParent = d.parent;
-  document.getElementById('fbCurrentPath').textContent = d.current;
-  document.getElementById('fbUpBtn').disabled = !d.parent;
-  const dirs = d.directories || [];
-  listEl.innerHTML = dirs.length
-    ? dirs.map(dir => {
-        const esc = dir.path.replace(/'/g, "\\'");
-        return `<div class="file-row" onclick="browseDir('${esc}')"><span>📁 ${escapeHtml(dir.name)}</span><span class="meta">Open →</span></div>`;
-      }).join('')
-    : '<div class="meta" style="padding:8px;">No subfolders here. Click "Grant This Folder" to select this directory.</div>';
 }
 
 async function browseParentDir() {
@@ -304,16 +335,17 @@ async function tryNativePickerFallback() {
 
 async function refresh() {
   try {
-    const [peersRes, gcRes, llmRes, foldersRes, tracesRes, modelsRes, dlRes, engRes, learnRes] = await Promise.all([
+    const [peersRes, gcRes, llmRes, foldersRes, tracesRes, modelsRes, dlRes, engRes, learnRes, agentsRes] = await Promise.all([
       fetch('/api/peers'), fetch('/api/gc'), fetch('/api/llm/status'),
       fetch('/api/folders'), fetch('/api/traces'), fetch('/api/peers/models'),
-      fetch('/api/hf/downloads'), fetch('/api/engine/status'), fetch('/api/learn/state')
+      fetch('/api/hf/downloads'), fetch('/api/engine/status'), fetch('/api/learn/state'), fetch('/api/agents')
     ]);
-    const [peers, gc, llm, foldersData, tracesData, modelsData, dlData, eng, learnData] = await Promise.all([
+    const [peers, gc, llm, foldersData, tracesData, modelsData, dlData, eng, learnData, agentsData] = await Promise.all([
       peersRes.json(), gcRes.json(), llmRes.json(), foldersRes.json(),
-      tracesRes.json(), modelsRes.json(), dlRes.json(), engRes.json(), learnRes.json()
+      tracesRes.json(), modelsRes.json(), dlRes.json(), engRes.json(), learnRes.json(), agentsRes.json()
     ]);
     latestPeers = peers;
+    populateDynamicBackends(agentsData);
     updateChatReadiness();
     renderLearnState(learnData);
 
@@ -606,7 +638,7 @@ async function sendMessage() {
 
   const bodyEl = assistantEl.querySelector('.msg-body');
   const metaEl = assistantEl.querySelector('.route-meta');
-  const useStream = model !== 'claude' && model !== 'agy';
+  const useStream = !isDetectedCliModel(model);
   const t0 = performance.now();
 
   try {

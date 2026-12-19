@@ -28,6 +28,15 @@ pub struct GpuDevice {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedAgent {
+    pub id: String,
+    pub label: String,
+    pub kind: String, // "cli" | "local_server" | "desktop_app"
+    pub binary_or_path: String,
+    pub runnable_via_chat: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeInfo {
     pub node_id: String,
     pub name: String,
@@ -43,6 +52,8 @@ pub struct NodeInfo {
     pub gpus: Vec<GpuDevice>,
     pub capabilities: Vec<String>,
     pub cli_adapters: Vec<String>,
+    #[serde(default)]
+    pub detected_agents: Vec<DetectedAgent>,
     #[serde(default = "default_priority_weight")]
     pub priority_weight: f64,
     pub updated_at: DateTime<Utc>,
@@ -413,6 +424,7 @@ mod tests {
             }],
             capabilities: vec!["coder-fast".into()],
             cli_adapters: vec![],
+            detected_agents: vec![],
             priority_weight: 1.5,
             updated_at: now,
         };
@@ -444,6 +456,7 @@ mod tests {
             }],
             capabilities: vec!["coder-fast".into()],
             cli_adapters: vec!["claude".into(), "agy".into()],
+            detected_agents: vec![],
             priority_weight: 1.0,
             updated_at: now,
         };

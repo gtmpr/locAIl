@@ -1,4 +1,4 @@
-use locail_core::{GpuDevice, MeshConfig, NodeInfo, NodeStatus, MDNS_SERVICE_TYPE};
+use locail_core::{DetectedAgent, GpuDevice, MeshConfig, NodeInfo, NodeStatus, MDNS_SERVICE_TYPE};
 use anyhow::Result;
 use chrono::Utc;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -101,13 +101,12 @@ pub fn sample_local_node(node_id: &str, config: &MeshConfig, llm_reachable: bool
         }
     }
 
-    let mut cli_adapters = Vec::new();
-    if config.cli_adapters.enable_claude && binary_exists(&config.cli_adapters.claude_bin) {
-        cli_adapters.push("claude".to_string());
-    }
-    if config.cli_adapters.enable_agy && binary_exists(&config.cli_adapters.agy_bin) {
-        cli_adapters.push("agy".to_string());
-    }
+    let detected_agents = detect_installed_agents(config);
+    let cli_adapters: Vec<String> = detected_agents
+        .iter()
+        .filter(|a| a.runnable_via_chat)
+        .map(|a| a.id.clone())
+        .collect();
 
     let port = config.listen_port();
     let local_ip = detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
@@ -131,6 +130,7 @@ pub fn sample_local_node(node_id: &str, config: &MeshConfig, llm_reachable: bool
         gpus,
         capabilities: config.llm.capabilities.clone(),
         cli_adapters,
+        detected_agents,
         priority_weight: config.node.priority_weight,
         updated_at: Utc::now(),
     }
@@ -521,17 +521,100 @@ fn detect_apple_chip_name() -> Option<String> {
     }
 }
 
-fn binary_exists(bin: &str) -> bool {
+/// Dynamically auto-detects installed AI agent CLIs, local LLM runtimes, and macOS desktop apps.
+pub fn detect_installed_agents(config: &MeshConfig) -> Vec<DetectedAgent> {
+    let mut found = Vec::new();
+
+    let candidates: Vec<(&str, &str, &str, &str, bool)> = vec![
+        ("claude", "Claude Code CLI", "cli", &config.cli_adapters.claude_bin, config.cli_adapters.enable_claude),
+        ("agy", "Antigravity CLI", "cli", &config.cli_adapters.agy_bin, config.cli_adapters.enable_agy),
+        ("gemini", "Gemini CLI", "cli", "gemini", true),
+        ("codex", "Codex CLI", "cli", "codex", true),
+        ("opencode", "OpenCode CLI", "cli", "opencode", true),
+        ("goose", "Goose Agent CLI", "cli", "goose", true),
+        ("aider", "Aider CLI", "cli", "aider", true),
+        ("openclaw", "OpenClaw", "cli", "openclaw", false),
+        ("ollama", "Ollama", "local_server", "ollama", false),
+        ("lms", "LM Studio", "local_server", "lms", false),
+    ];
+
+    for (id, label, kind, bin, runnable) in candidates {
+        if let Some(resolved) = find_binary_path(bin) {
+            found.push(DetectedAgent {
+                id: id.to_string(),
+                label: label.to_string(),
+                kind: kind.to_string(),
+                binary_or_path: resolved,
+                runnable_via_chat: runnable,
+            });
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let apps = [
+            ("claude-desktop", "Claude Desktop App", "/Applications/Claude.app"),
+            ("antigravity-app", "Antigravity App", "/Applications/Antigravity.app"),
+            ("lmstudio-app", "LM Studio App", "/Applications/LM Studio.app"),
+            ("cursor-app", "Cursor App", "/Applications/Cursor.app"),
+            ("ollama-app", "Ollama App", "/Applications/Ollama.app"),
+        ];
+        for (id, label, path) in apps {
+            if std::path::Path::new(path).exists() {
+                found.push(DetectedAgent {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    kind: "desktop_app".to_string(),
+                    binary_or_path: path.to_string(),
+                    runnable_via_chat: false,
+                });
+            }
+        }
+    }
+
+    found
+}
+
+fn find_binary_path(bin: &str) -> Option<String> {
     let probe = if cfg!(target_os = "windows") {
         "where"
     } else {
         "which"
     };
-    std::process::Command::new(probe)
-        .arg(bin)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    if let Ok(out) = std::process::Command::new(probe).arg(bin).output() {
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !line.is_empty() {
+                return Some(line);
+            }
+        }
+    }
+
+    // Fallback check in common user/Homebrew directories (for GUI .app launches with minimal PATH)
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let extra_dirs = [
+            "/opt/homebrew/bin".to_string(),
+            "/usr/local/bin".to_string(),
+            format!("{}/.local/bin", home),
+            format!("{}/.lmstudio/bin", home),
+            format!("{}/.openclaw/bin", home),
+            format!("{}/Library/Application Support/Antigravity/bin", home),
+        ];
+        for dir in extra_dirs {
+            let candidate = std::path::PathBuf::from(dir).join(bin);
+            if candidate.is_file() {
+                return Some(candidate.display().to_string());
+            }
+        }
+    }
+    None
 }
 
 fn detect_lan_ip() -> Option<String> {

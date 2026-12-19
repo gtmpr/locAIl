@@ -219,6 +219,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/engine/install", post(post_engine_install))
         .route("/api/status", get(local_status))
         .route("/api/peers", get(all_peers))
+        .route("/api/agents", get(get_detected_agents))
         .route("/api/gc", get(get_gc_audit))
         .route("/api/gc/sweep", post(post_gc_sweep))
         .route("/api/folders", get(get_allowed_folders).post(post_add_folder))
@@ -703,6 +704,33 @@ async fn local_status(State(state): State<AppState>) -> Json<NodeInfo> {
 
 async fn all_peers(State(state): State<AppState>) -> Json<Vec<NodeInfo>> {
     Json(state.registry.all_nodes_ranked().await)
+}
+
+async fn get_detected_agents(State(state): State<AppState>) -> Json<Value> {
+    let nodes = state.registry.all_nodes_ranked().await;
+    let mut agents = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for node in &nodes {
+        for a in &node.detected_agents {
+            if seen.insert(a.id.clone()) {
+                agents.push(json!({
+                    "id": a.id,
+                    "label": a.label,
+                    "kind": a.kind,
+                    "binary_or_path": a.binary_or_path,
+                    "runnable_via_chat": a.runnable_via_chat,
+                    "node": node.name
+                }));
+            }
+        }
+    }
+
+    let local_capabilities: Vec<String> = state.config.models.aliases.keys().cloned().collect();
+    Json(json!({
+        "local_capabilities": local_capabilities,
+        "agents": agents
+    }))
 }
 
 async fn get_gc_audit(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
@@ -1324,9 +1352,20 @@ async fn get_fs_browse(Query(q): Query<BrowseFsQuery>) -> Result<Json<Value>, (S
     });
 
     let parent = target.parent().map(|p| p.display().to_string());
+    let mut quick_dirs = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        quick_dirs.push(json!({ "label": "Home", "path": home.display().to_string() }));
+        for sub in ["Documents", "Desktop", "Downloads", "Projects"] {
+            let p = home.join(sub);
+            if p.is_dir() {
+                quick_dirs.push(json!({ "label": sub, "path": p.display().to_string() }));
+            }
+        }
+    }
     Ok(Json(json!({
         "current": target.display().to_string(),
         "parent": parent,
+        "quick_dirs": quick_dirs,
         "directories": dirs_list
     })))
 }
@@ -1544,20 +1583,26 @@ async fn openai_chat_completions(
         None
     };
 
-    if requested_model == "claude" || requested_model == "agy" {
+    let local_node = state.registry.local.read().await.clone();
+    if let Some(agent) = local_node
+        .detected_agents
+        .iter()
+        .find(|a| a.id == requested_model && a.runnable_via_chat)
+    {
         let prompt = extract_last_user_prompt(&payload);
-        let bin = if requested_model == "claude" {
-            &state.config.cli_adapters.claude_bin
-        } else {
-            &state.config.cli_adapters.agy_bin
-        };
-        let res = run_cli_adapter(&requested_model, bin, &prompt, verified_workspace.as_deref())
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+        let res = run_cli_adapter(
+            &agent.id,
+            &agent.binary_or_path,
+            &prompt,
+            verified_workspace.as_deref(),
+        )
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
         let text = res
             .output
             .get("result")
             .or_else(|| res.output.get("response"))
+            .or_else(|| res.output.get("raw"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
@@ -1669,4 +1714,101 @@ fn verify_mesh_token(config: &MeshConfig, headers: &HeaderMap) -> Result<(), (St
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod e2e_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn live_http_server_e2e_routes_and_folder_browser_work() {
+        let tmp = std::env::temp_dir().join(format!("locail-e2e-{}", uuid::Uuid::new_v4()));
+        let zones = StorageZones {
+            cache_root: tmp.clone(),
+            sandboxes_dir: tmp.join("runs"),
+            traces_dir: tmp.join("traces"),
+            models_dir: tmp.join("models"),
+        };
+        zones.ensure_dirs().unwrap();
+        let config = MeshConfig::default();
+        let registry = PeerRegistry::new(&config);
+        let state = AppState {
+            config: Arc::new(config),
+            registry,
+            zones: zones.clone(),
+            supervisor: LlmSupervisor::new(),
+            downloads: DownloadManager::new(),
+            engine: EngineManager::new(&zones.cache_root),
+            learning: LearningStore::new(&zones.cache_root),
+            allowed_folders: Arc::new(RwLock::new(Vec::new())),
+            http: reqwest::Client::new(),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{}", addr);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. UI HTML & JS assets
+        let html = client.get(format!("{}/", base)).send().await.unwrap();
+        assert!(html.status().is_success());
+        assert!(html.text().await.unwrap().contains("locAIl Studio"));
+
+        let js = client.get(format!("{}/assets/app.js", base)).send().await.unwrap();
+        assert!(js.status().is_success());
+
+        // 2. Health, Peers, Dynamic Agents
+        let health: Value = client.get(format!("{}/health", base)).send().await.unwrap().json().await.unwrap();
+        assert_eq!(health["status"], "ok");
+
+        let agents: Value = client.get(format!("{}/api/agents", base)).send().await.unwrap().json().await.unwrap();
+        assert!(agents["agents"].is_array());
+        assert!(agents["local_capabilities"].is_array());
+
+        // 3. Visual Folder Browser (/api/fs/browse) & Grant Folder (/api/folders)
+        let browse: Value = client
+            .get(format!("{}/api/fs/browse?path={}", base, tmp.display()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(browse["current"].as_str().unwrap(), tmp.display().to_string());
+        assert!(browse["directories"].is_array());
+
+        let grant: Value = client
+            .post(format!("{}/api/folders", base))
+            .json(&json!({ "path": tmp.display().to_string() }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(grant["folders"].as_array().unwrap().len(), 1);
+
+        // 4. Learning state & heuristic coach
+        let learn: Value = client.get(format!("{}/api/learn/state", base)).send().await.unwrap().json().await.unwrap();
+        assert!(learn["stats"].is_object());
+
+        let coach: Value = client
+            .post(format!("{}/api/learn/analyze", base))
+            .json(&json!({ "analyzer": "heuristic" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(coach["productivity_feedback"].is_array());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

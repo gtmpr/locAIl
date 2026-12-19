@@ -73,11 +73,7 @@
             </div>
 
             <select id="chatModel" class="select-pill" onchange="updateChatReadiness()">
-              <option value="coder-fast">Local GPU · coder-fast</option>
-              <option value="reasoning-large">Local GPU · reasoning-large</option>
-              <option value="vision-gui">Local GPU · vision-gui</option>
-              <option value="claude">Claude Code (claude -p)</option>
-              <option value="agy">Antigravity (agy -p)</option>
+              <option value="coder-fast">Scanning installed agents &amp; GPUs...</option>
             </select>
             <span id="backendStatusBadge" class="badge BUSY">Checking...</span>
           </div>
@@ -389,11 +385,9 @@
     <div class="modal-card" style="width:560px;">
       <div class="row" style="margin-bottom:10px;">
         <strong>Choose a Project Folder</strong>
-        <div style="display:flex;gap:6px;">
-          <button class="btn-sm" onclick="tryNativePickerFallback()">Open OS Finder</button>
-          <button class="btn-sm btn-ghost" onclick="closeFolderBrowser()">✕</button>
-        </div>
+        <button class="btn-sm btn-ghost" onclick="closeFolderBrowser()">✕</button>
       </div>
+      <div id="fbQuickDirs" class="chips-row" style="margin:0 0 8px 0;"></div>
       <div class="row" style="margin-bottom:10px;background:#070a0e;border:1px solid var(--border);padding:7px 10px;border-radius:8px;">
         <code id="fbCurrentPath" style="background:transparent;padding:0;word-break:break-all;">~</code>
         <button id="fbUpBtn" class="btn-sm" onclick="browseParentDir()">↑ Up</button>
