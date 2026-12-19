@@ -384,6 +384,30 @@
     </main>
   </div>
 
+  <!-- VISUAL FOLDER BROWSER MODAL (Works reliably on all OSes & remote browsers) -->
+  <div id="folderBrowserModal" class="modal-backdrop" style="display:none;">
+    <div class="modal-card" style="width:560px;">
+      <div class="row" style="margin-bottom:10px;">
+        <strong>Choose a Project Folder</strong>
+        <div style="display:flex;gap:6px;">
+          <button class="btn-sm" onclick="tryNativePickerFallback()">Open OS Finder</button>
+          <button class="btn-sm btn-ghost" onclick="closeFolderBrowser()">✕</button>
+        </div>
+      </div>
+      <div class="row" style="margin-bottom:10px;background:#070a0e;border:1px solid var(--border);padding:7px 10px;border-radius:8px;">
+        <code id="fbCurrentPath" style="background:transparent;padding:0;word-break:break-all;">~</code>
+        <button id="fbUpBtn" class="btn-sm" onclick="browseParentDir()">↑ Up</button>
+      </div>
+      <div id="fbDirList" style="max-height:280px;overflow-y:auto;border:1px solid var(--border);border-radius:9px;padding:6px;background:#080b10;margin-bottom:12px;">
+        Loading folders...
+      </div>
+      <div class="row" style="justify-content:flex-end;">
+        <button class="btn-ghost" onclick="closeFolderBrowser()">Cancel</button>
+        <button class="btn-primary" onclick="grantBrowsedFolder()">Grant This Folder</button>
+      </div>
+    </div>
+  </div>
+
   <!-- APPLY-TO-FILE MODAL (Replaces browser prompt()) -->
   <div id="applyModal" class="modal-backdrop" style="display:none;">
     <div class="modal-card">

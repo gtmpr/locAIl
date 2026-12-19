@@ -228,14 +228,74 @@ function updateChatReadiness() {
   }
 }
 
+let fbCurrent = null;
+let fbParent = null;
+let fbSelectInChat = true;
+
 async function pickNativeFolder(selectInChat) {
-  toast('Opening native folder selector...');
+  fbSelectInChat = !!selectInChat;
+  document.getElementById('folderBrowserModal').style.display = 'flex';
+  await browseDir(fbCurrent || '');
+}
+
+function closeFolderBrowser() {
+  document.getElementById('folderBrowserModal').style.display = 'none';
+}
+
+async function browseDir(path) {
+  const listEl = document.getElementById('fbDirList');
+  listEl.innerHTML = '<div class="meta" style="padding:8px;">Loading...</div>';
+  const url = path ? '/api/fs/browse?path=' + encodeURIComponent(path) : '/api/fs/browse';
+  const r = await fetch(url);
+  if (!r.ok) {
+    listEl.innerHTML = `<div class="meta" style="color:var(--red);padding:8px;">${escapeHtml(await r.text())}</div>`;
+    return;
+  }
+  const d = await r.json();
+  fbCurrent = d.current;
+  fbParent = d.parent;
+  document.getElementById('fbCurrentPath').textContent = d.current;
+  document.getElementById('fbUpBtn').disabled = !d.parent;
+  const dirs = d.directories || [];
+  listEl.innerHTML = dirs.length
+    ? dirs.map(dir => {
+        const esc = dir.path.replace(/'/g, "\\'");
+        return `<div class="file-row" onclick="browseDir('${esc}')"><span>📁 ${escapeHtml(dir.name)}</span><span class="meta">Open →</span></div>`;
+      }).join('')
+    : '<div class="meta" style="padding:8px;">No subfolders here. Click "Grant This Folder" to select this directory.</div>';
+}
+
+async function browseParentDir() {
+  if (fbParent) await browseDir(fbParent);
+}
+
+async function grantBrowsedFolder() {
+  if (!fbCurrent) return;
+  const r = await fetch('/api/folders', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: fbCurrent })
+  });
+  if (!r.ok) return toast('Failed granting folder: ' + await r.text(), 'err');
+  const selected = fbCurrent;
+  closeFolderBrowser();
+  await refresh();
+  if (fbSelectInChat) {
+    document.getElementById('chatWorkspace').value = selected;
+    await loadWorkspaceInspector();
+  }
+  toast('Granted folder: ' + selected);
+}
+
+async function tryNativePickerFallback() {
+  toast('Opening native OS folder dialog...');
   const r = await fetch('/api/folders/pick', { method: 'POST' });
-  if (!r.ok) return toast('Folder picker failed: ' + await r.text(), 'err');
+  if (!r.ok) return toast('OS picker unavailable: ' + await r.text(), 'err');
   const data = await r.json();
   if (data.cancelled) return;
+  closeFolderBrowser();
   await refresh();
-  if (selectInChat && data.selected) {
+  if (fbSelectInChat && data.selected) {
     document.getElementById('chatWorkspace').value = data.selected;
     await loadWorkspaceInspector();
   }

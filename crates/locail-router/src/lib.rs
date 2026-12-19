@@ -191,6 +191,12 @@ pub struct WorkspaceFileQuery {
     pub rel: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BrowseFsQuery {
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(serve_dashboard))
@@ -218,6 +224,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/folders", get(get_allowed_folders).post(post_add_folder))
         .route("/api/folders/pick", post(post_pick_folder))
         .route("/api/folders/remove", post(post_remove_folder))
+        .route("/api/fs/browse", get(get_fs_browse))
         .route("/api/workspace/tree", get(get_workspace_tree))
         .route("/api/workspace/file", get(get_workspace_file))
         .route("/api/workspace/apply", post(post_workspace_apply))
@@ -1269,18 +1276,79 @@ async fn post_pick_folder(
     })))
 }
 
+async fn get_fs_browse(Query(q): Query<BrowseFsQuery>) -> Result<Json<Value>, (StatusCode, String)> {
+    let target = q
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("/"));
+
+    if !target.is_dir() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Not a directory: {}", target.display()),
+        ));
+    }
+
+    let mut dirs_list = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&target) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    dirs_list.push(json!({
+                        "name": name,
+                        "path": p.display().to_string()
+                    }));
+                }
+            }
+        }
+    }
+    dirs_list.sort_by(|a, b| {
+        a.get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase()
+            .cmp(
+                &b.get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase(),
+            )
+    });
+
+    let parent = target.parent().map(|p| p.display().to_string());
+    Ok(Json(json!({
+        "current": target.display().to_string(),
+        "parent": parent,
+        "directories": dirs_list
+    })))
+}
+
 async fn open_native_folder_dialog() -> Result<Option<String>> {
     #[cfg(target_os = "macos")]
     {
         let out = Command::new("osascript")
             .args([
                 "-e",
+                r#"tell application "System Events" to activate"#,
+                "-e",
                 r#"POSIX path of (choose folder with prompt "Select a project folder to grant to locAIl")"#,
             ])
             .output()
             .await?;
         if !out.status.success() {
-            return Ok(None); // User clicked Cancel
+            let err_txt = String::from_utf8_lossy(&out.stderr);
+            if err_txt.contains("-128") || err_txt.contains("User canceled") {
+                return Ok(None);
+            }
+            anyhow::bail!("macOS folder dialog error: {}", err_txt.trim());
         }
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         return Ok(if s.is_empty() { None } else { Some(s) });
