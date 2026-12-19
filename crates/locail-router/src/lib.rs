@@ -1,9 +1,14 @@
 pub mod agent;
 pub mod downloads;
 pub mod engine;
+pub mod learning;
 pub mod supervisor;
 
 use agent::{run_autonomous_agent, AgentRunRequest};
+use learning::{
+    build_coach_llm_prompt, parse_coach_json, LearningStore, ProposedExample, ProposedSkill,
+    SessionTurn,
+};
 use locail_core::{MeshConfig, NodeInfo, NodeStatus, StorageZones};
 use locail_sandbox::{
     gc_audit, gc_sweep, run_ephemeral, run_ephemeral_test, EphemeralRunRequest,
@@ -43,8 +48,24 @@ pub struct AppState {
     pub supervisor: LlmSupervisor,
     pub downloads: DownloadManager,
     pub engine: EngineManager,
+    pub learning: LearningStore,
     pub allowed_folders: Arc<RwLock<Vec<PathBuf>>>,
     pub http: reqwest::Client,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AnalyzeRequest {
+    #[serde(default = "default_analyzer")]
+    pub analyzer: String, // "auto" | "claude" | "agy" | "local" | "heuristic"
+}
+
+fn default_analyzer() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeleteKeyRequest {
+    pub key: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -179,6 +200,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/shutdown", post(post_shutdown))
         .route("/api/agent/run", post(post_agent_run))
         .route("/api/artifacts/:run_id/:filename", get(get_artifact_file))
+        .route("/api/learn/state", get(get_learn_state))
+        .route("/api/learn/record", post(post_learn_record))
+        .route("/api/learn/clear-sessions", post(post_learn_clear_sessions))
+        .route("/api/learn/analyze", post(post_learn_analyze))
+        .route("/api/learn/skills", post(post_learn_save_skill))
+        .route("/api/learn/skills/delete", post(post_learn_delete_skill))
+        .route("/api/learn/examples", post(post_learn_save_example))
+        .route("/api/learn/examples/delete", post(post_learn_delete_example))
+        .route("/api/learn/export-jsonl", get(get_learn_export_jsonl))
         .route("/api/engine/status", get(get_engine_status))
         .route("/api/engine/install", post(post_engine_install))
         .route("/api/status", get(local_status))
@@ -449,6 +479,183 @@ async fn post_agent_run(
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+}
+
+async fn get_learn_state(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "stats": state.learning.stats(),
+        "skills": state.learning.list_skills(),
+        "examples": state.learning.list_examples(),
+        "skills_dir": state.learning.skills_dir.display().to_string()
+    }))
+}
+
+async fn post_learn_record(
+    State(state): State<AppState>,
+    Json(turn): Json<SessionTurn>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    state
+        .learning
+        .record_turn(&turn)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "stats": state.learning.stats() })))
+}
+
+async fn post_learn_clear_sessions(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    state
+        .learning
+        .clear_sessions()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "stats": state.learning.stats() })))
+}
+
+async fn post_learn_save_skill(
+    State(state): State<AppState>,
+    Json(skill): Json<ProposedSkill>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let saved = state
+        .learning
+        .save_skill(skill)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::to_value(saved).unwrap_or_default()))
+}
+
+async fn post_learn_delete_skill(
+    State(state): State<AppState>,
+    Json(req): Json<DeleteKeyRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    state
+        .learning
+        .delete_skill(&req.key)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn post_learn_save_example(
+    State(state): State<AppState>,
+    Json(example): Json<ProposedExample>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let saved = state
+        .learning
+        .save_example(example)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::to_value(saved).unwrap_or_default()))
+}
+
+async fn post_learn_delete_example(
+    State(state): State<AppState>,
+    Json(req): Json<DeleteKeyRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    state
+        .learning
+        .delete_example(&req.key)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn get_learn_export_jsonl(State(state): State<AppState>) -> impl IntoResponse {
+    let body = state.learning.export_qlora_jsonl();
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "application/x-ndjson"),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"locail-qlora-dataset.jsonl\"",
+            ),
+        ],
+        body,
+    )
+}
+
+async fn post_learn_analyze(
+    State(state): State<AppState>,
+    Json(req): Json<AnalyzeRequest>,
+) -> Json<Value> {
+    let turns = state.learning.list_turns(20);
+    if turns.is_empty() || req.analyzer == "heuristic" {
+        return Json(serde_json::to_value(state.learning.heuristic_coach()).unwrap_or_default());
+    }
+
+    let prompt = build_coach_llm_prompt(&turns);
+    let local_info = state.registry.local.read().await.clone();
+
+    let chosen = if req.analyzer == "auto" {
+        if state.registry.best_idle_llm_node(None).await.is_some() {
+            "local"
+        } else if local_info.cli_adapters.iter().any(|c| c == "claude") {
+            "claude"
+        } else if local_info.cli_adapters.iter().any(|c| c == "agy") {
+            "agy"
+        } else {
+            "heuristic"
+        }
+    } else {
+        req.analyzer.as_str()
+    };
+
+    let raw_reply: Option<String> = match chosen {
+        "claude" => run_cli_adapter("claude", &state.config.cli_adapters.claude_bin, &prompt, None)
+            .await
+            .ok()
+            .and_then(|r| {
+                r.output
+                    .get("result")
+                    .or_else(|| r.output.get("response"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            }),
+        "agy" => run_cli_adapter("agy", &state.config.cli_adapters.agy_bin, &prompt, None)
+            .await
+            .ok()
+            .and_then(|r| {
+                r.output
+                    .get("response")
+                    .or_else(|| r.output.get("result"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            }),
+        "local" => {
+            if let Some(node) = state.registry.best_idle_llm_node(None).await {
+                let llm_base = node
+                    .llm_endpoint
+                    .as_deref()
+                    .unwrap_or("http://127.0.0.1:8080")
+                    .trim_end_matches('/');
+                let url = format!("{}/v1/chat/completions", llm_base);
+                let payload = json!({
+                    "model": state.config.resolve_model_alias("coder-fast"),
+                    "messages": [{ "role": "user", "content": prompt }],
+                    "temperature": 0.2,
+                    "stream": false
+                });
+                match state.http.post(&url).json(&payload).send().await {
+                    Ok(resp) if resp.status().is_success() => resp
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| {
+                            v.pointer("/choices/0/message/content")
+                                .and_then(|s| s.as_str())
+                                .map(|s| s.to_string())
+                        }),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    if let Some(raw) = raw_reply {
+        if let Ok(parsed) = parse_coach_json(&raw) {
+            return Json(serde_json::to_value(parsed).unwrap_or_default());
+        }
+    }
+
+    Json(serde_json::to_value(state.learning.heuristic_coach()).unwrap_or_default())
 }
 
 async fn get_artifact_file(
@@ -1301,9 +1508,19 @@ async fn openai_chat_completions(
     }
 
     let resolved_model = state.config.resolve_model_alias(&requested_model);
+    let user_prompt = extract_last_user_prompt(&payload);
+    let distilled_meta = state.learning.build_distilled_system_prompt(&user_prompt);
+    let mut distilled_header = String::new();
+
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("model".to_string(), json!(resolved_model));
         obj.remove("workspace");
+        if let Some((sys_ctx, sk_n, ex_n)) = distilled_meta {
+            distilled_header = format!("{} skills, {} examples", sk_n, ex_n);
+            if let Some(msgs) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                msgs.insert(0, json!({ "role": "system", "content": sys_ctx }));
+            }
+        }
     }
 
     let target = state
@@ -1351,12 +1568,14 @@ async fn openai_chat_completions(
 
     let stream = upstream.bytes_stream();
     let body = Body::from_stream(stream);
-    Ok(Response::builder()
+    let mut builder = Response::builder()
         .status(status)
         .header("Content-Type", content_type)
-        .header("X-Locail-Node", node.name)
-        .body(body)
-        .unwrap())
+        .header("X-Locail-Node", node.name);
+    if !distilled_header.is_empty() {
+        builder = builder.header("X-Locail-Distilled", distilled_header);
+    }
+    Ok(builder.body(body).unwrap())
 }
 
 fn extract_last_user_prompt(payload: &Value) -> String {

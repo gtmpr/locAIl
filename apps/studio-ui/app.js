@@ -244,17 +244,18 @@ async function pickNativeFolder(selectInChat) {
 
 async function refresh() {
   try {
-    const [peersRes, gcRes, llmRes, foldersRes, tracesRes, modelsRes, dlRes, engRes] = await Promise.all([
+    const [peersRes, gcRes, llmRes, foldersRes, tracesRes, modelsRes, dlRes, engRes, learnRes] = await Promise.all([
       fetch('/api/peers'), fetch('/api/gc'), fetch('/api/llm/status'),
       fetch('/api/folders'), fetch('/api/traces'), fetch('/api/peers/models'),
-      fetch('/api/hf/downloads'), fetch('/api/engine/status')
+      fetch('/api/hf/downloads'), fetch('/api/engine/status'), fetch('/api/learn/state')
     ]);
-    const [peers, gc, llm, foldersData, tracesData, modelsData, dlData, eng] = await Promise.all([
+    const [peers, gc, llm, foldersData, tracesData, modelsData, dlData, eng, learnData] = await Promise.all([
       peersRes.json(), gcRes.json(), llmRes.json(), foldersRes.json(),
-      tracesRes.json(), modelsRes.json(), dlRes.json(), engRes.json()
+      tracesRes.json(), modelsRes.json(), dlRes.json(), engRes.json(), learnRes.json()
     ]);
     latestPeers = peers;
     updateChatReadiness();
+    renderLearnState(learnData);
 
     const idleCount = peers.filter(n => n.status === 'IDLE').length;
     const busyCount = peers.filter(n => n.status === 'BUSY').length;
@@ -555,13 +556,15 @@ async function sendMessage() {
       body: JSON.stringify({ model, messages: chatHistory, stream: useStream, workspace: activeWorkspace })
     });
     const routedNode = resp.headers.get('X-Locail-Node') || model;
-    metaEl.textContent = `Node: ${routedNode}`;
+    const distilled = resp.headers.get('X-Locail-Distilled');
+    metaEl.textContent = `Node: ${routedNode}` + (distilled ? ` · Distilled: ${distilled}` : '');
 
     if (!resp.ok) {
       bodyEl.innerHTML = `<span style="color:var(--red)">${escapeHtml(await resp.text())}</span>`;
       return;
     }
 
+    let finalAssistantText = '';
     if (useStream && resp.body) {
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
@@ -588,14 +591,27 @@ async function sendMessage() {
           } catch {}
         }
       }
-      metaEl.textContent = `Node: ${routedNode} · ${((performance.now() - t0) / 1000).toFixed(1)}s`;
+      finalAssistantText = full;
+      metaEl.textContent = `Node: ${routedNode}` + (distilled ? ` · Distilled: ${distilled}` : '') + ` · ${((performance.now() - t0) / 1000).toFixed(1)}s`;
       chatHistory.push({ role: 'assistant', content: full });
     } else {
       const data = await resp.json();
       const text = data.choices?.[0]?.message?.content || JSON.stringify(data, null, 2);
+      finalAssistantText = text;
       bodyEl.innerHTML = renderMarkdown(text);
       metaEl.textContent = `Node: ${routedNode} · ${((performance.now() - t0) / 1000).toFixed(1)}s`;
       chatHistory.push({ role: 'assistant', content: text });
+    }
+
+    if (finalAssistantText) {
+      recordSessionTurn(model, 'chat', activeWorkspace, raw, finalAssistantText);
+      const pB64 = btoa(unescape(encodeURIComponent(raw)));
+      const rB64 = btoa(unescape(encodeURIComponent(finalAssistantText)));
+      assistantEl.insertAdjacentHTML('beforeend',
+        `<div style="margin-top:8px;display:flex;justify-content:flex-end;">
+          <button class="btn-sm btn-ghost" onclick="saveGoldenFromChat('${model}','${pB64}','${rB64}')">Save as Golden Example</button>
+        </div>`
+      );
     }
   } catch (e) {
     bodyEl.innerHTML = `<span style="color:var(--red)">${escapeHtml(String(e))}</span>`;
@@ -731,6 +747,165 @@ async function sweepGc() {
     body: JSON.stringify({ sweep_models: false })
   });
   toast('Swept Zone 3 caches cleanly.');
+  await refresh();
+}
+
+// Learning, Coaching & Tier 1 Distillation
+let latestCoachProposal = null;
+
+async function recordSessionTurn(backend, mode, workspace, prompt, response) {
+  try {
+    await fetch('/api/learn/record', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 't-' + Date.now(),
+        timestamp: new Date().toISOString(),
+        backend,
+        mode,
+        workspace,
+        prompt,
+        response,
+        verified: false
+      })
+    });
+  } catch {}
+}
+
+async function saveGoldenFromChat(backend, promptB64, respB64) {
+  const prompt = decodeURIComponent(escape(atob(promptB64)));
+  const response = decodeURIComponent(escape(atob(respB64)));
+  const title = prompt.slice(0, 56);
+  const tags = prompt.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length >= 3).slice(0, 6);
+  const r = await fetch('/api/learn/examples', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title, tags, prompt, response, source_backend: backend })
+  });
+  if (r.ok) {
+    toast('Saved to Golden Example Bank (auto-injected into local GPUs)');
+    await refresh();
+  }
+}
+
+function renderLearnState(data) {
+  if (!data || !data.stats) return;
+  const st = data.stats;
+  document.getElementById('learnStatsGrid').innerHTML = `
+    <div class="stat-box"><div class="meta">Recorded Turns</div><div class="stat-val">${st.session_turns}</div></div>
+    <div class="stat-box"><div class="meta">Approved Skills</div><div class="stat-val" style="color:var(--emerald)">${st.skills_count}</div></div>
+    <div class="stat-box"><div class="meta">Golden Examples</div><div class="stat-val">${st.golden_examples_count}</div></div>
+    <div class="stat-box"><div class="meta">Tier 2 QLoRA Readiness</div><div class="stat-val">${st.golden_examples_count} / ${st.qlora_recommended_min}</div></div>
+  `;
+
+  const skills = data.skills || [];
+  document.getElementById('savedSkillsList').innerHTML = skills.length
+    ? skills.map(s => `
+      <div style="padding:10px;background:#080b10;border:1px solid var(--border);border-radius:9px;margin-bottom:8px;">
+        <div class="row" style="margin-bottom:4px;">
+          <b>${escapeHtml(s.name)}</b>
+          <button class="btn-sm btn-ghost" onclick="deleteSkill('${escapeHtml(s.slug)}')">Delete</button>
+        </div>
+        <div class="meta">${escapeHtml(s.description)}</div>
+        <div class="meta" style="margin-top:4px;font-family:var(--mono)">triggers: ${escapeHtml((s.triggers || []).join(', '))}</div>
+      </div>`).join('')
+    : 'No skills saved yet. Click "Learn & Coach Me" after a few chats.';
+
+  const examples = data.examples || [];
+  document.getElementById('savedExamplesList').innerHTML = examples.length
+    ? examples.map(e => `
+      <div style="padding:10px;background:#080b10;border:1px solid var(--border);border-radius:9px;margin-bottom:8px;">
+        <div class="row" style="margin-bottom:4px;">
+          <b>${escapeHtml(e.title)}</b>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <span class="badge IDLE">${escapeHtml(e.source_backend)}</span>
+            <button class="btn-sm btn-ghost" onclick="deleteExample('${escapeHtml(e.id)}')">Delete</button>
+          </div>
+        </div>
+        <div class="meta">${escapeHtml((e.prompt || '').slice(0, 140))}</div>
+      </div>`).join('')
+    : 'No golden examples saved yet. Click "Save as Golden Example" on any great response in Chat.';
+}
+
+async function runCoachAnalysis() {
+  const analyzer = document.getElementById('coachAnalyzer').value;
+  const panel = document.getElementById('coachProposalPanel');
+  const body = document.getElementById('coachProposalBody');
+  panel.style.display = 'block';
+  body.innerHTML = '<div class="meta">Analyzing your local session history...</div>';
+  toast('Running Learn & Coach analysis...');
+
+  const r = await fetch('/api/learn/analyze', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ analyzer })
+  });
+  const res = await r.json();
+  latestCoachProposal = res;
+
+  const fbHtml = (res.productivity_feedback || []).map(f => `<li style="margin-bottom:6px;">${escapeHtml(f)}</li>`).join('');
+  const skHtml = (res.proposed_skills || []).map((s, idx) => `
+    <div style="padding:10px;background:#080b10;border:1px solid var(--border);border-radius:9px;margin-bottom:8px;">
+      <div class="row">
+        <b>Skill: ${escapeHtml(s.name)}</b>
+        <button class="btn-sm btn-primary" onclick="approveProposedSkill(${idx})">Approve &amp; Save SKILL.md</button>
+      </div>
+      <div class="meta">${escapeHtml(s.description)}</div>
+      <pre class="code-box" style="margin-top:6px;">${escapeHtml(s.body)}</pre>
+    </div>`).join('');
+  const exHtml = (res.proposed_examples || []).map((e, idx) => `
+    <div style="padding:10px;background:#080b10;border:1px solid var(--border);border-radius:9px;margin-bottom:8px;">
+      <div class="row">
+        <b>Example: ${escapeHtml(e.title)}</b>
+        <button class="btn-sm btn-primary" onclick="approveProposedExample(${idx})">Approve Golden Example</button>
+      </div>
+      <div class="meta">${escapeHtml((e.prompt || '').slice(0, 180))}</div>
+    </div>`).join('');
+
+  body.innerHTML = `
+    <div style="font-size:13.5px;margin-bottom:10px;">${escapeHtml(res.summary || '')}</div>
+    ${fbHtml ? `<div class="panel-title" style="margin-bottom:6px;">Prompting &amp; Productivity Feedback</div><ul style="margin:0 0 14px 18px;font-size:13px;color:var(--text);">${fbHtml}</ul>` : ''}
+    ${skHtml ? `<div class="panel-title" style="margin-bottom:6px;">Drafted Reusable Skills</div>${skHtml}` : ''}
+    ${exHtml ? `<div class="panel-title" style="margin-bottom:6px;">Suggested Golden Examples</div>${exHtml}` : ''}
+  `;
+}
+
+async function approveProposedSkill(idx) {
+  const s = latestCoachProposal?.proposed_skills?.[idx];
+  if (!s) return;
+  const r = await fetch('/api/learn/skills', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(s)
+  });
+  if (r.ok) { toast('Saved skill: ' + s.name); await refresh(); }
+}
+
+async function approveProposedExample(idx) {
+  const e = latestCoachProposal?.proposed_examples?.[idx];
+  if (!e) return;
+  const r = await fetch('/api/learn/examples', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(e)
+  });
+  if (r.ok) { toast('Saved golden example: ' + e.title); await refresh(); }
+}
+
+async function deleteSkill(slug) {
+  await fetch('/api/learn/skills/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: slug }) });
+  toast('Deleted skill');
+  await refresh();
+}
+
+async function deleteExample(id) {
+  await fetch('/api/learn/examples/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: id }) });
+  toast('Deleted example');
+  await refresh();
+}
+
+async function clearLearnSessions() {
+  if (!confirm('Clear recorded local session history? (Approved skills & golden examples are kept.)')) return;
+  await fetch('/api/learn/clear-sessions', { method: 'POST' });
+  toast('Cleared local session history.');
   await refresh();
 }
 

@@ -6,11 +6,13 @@ Designed for developers with heterogeneous personal hardware (e.g., an Apple Sil
 
 ---
 
-## Status: What's Done (v0.9.0 — locAIl Studio)
+## Status: What's Done (v0.10.0 — locAIl Studio)
 
 | Component | Status | Details |
 | :--- | :---: | :--- |
-| **Native macOS `locAIl.app` DMG & Singleton Controls (v0.8)** | Done | `locail-macos-arm64.dmg` now ships a real draggable **`locAIl.app`** + `/Applications` shortcut (runs silently without a Terminal window), cross-platform singleton check (re-opening focuses Studio UI instead of port-bind errors), `locail stop`, and in-UI **Quit Daemon**. |
+| **Learn, Coach & Tier 1 Local Distillation (v0.10)** | Done | Local-only opt-in session recording with one-click **Learn & Coach Me** (`/api/learn/analyze`): drafts reusable **`SKILL.md`** skills, gives prompting/productivity feedback, saves **Golden Examples**, automatically injects matching skills & examples into local GPU prompts (`X-Locail-Distilled`), and exports **ChatML JSONL** ready for Tier 2 Unsloth QLoRA training. |
+| **Native OS Folder Picker & Modern Studio UI (v0.9.2)** | Done | One-click **`+ Choose Folder`** opens native Finder (macOS), FolderBrowserDialog (Windows), or zenity/kdialog (Linux); crisp SVG sidebar, toast notifications, and in-app Apply-to-File modal. |
+| **Native macOS `locAIl.app` DMG & Singleton Controls (v0.8)** | Done | `locail-macos-arm64.dmg` ships a real draggable **`locAIl.app`** + `/Applications` shortcut (runs silently without a Terminal window, inherits Homebrew/CLI/Antigravity PATH), cross-platform singleton check, `locail stop`, and in-UI **Quit Daemon**. |
 | **Local Autonomous Agent Loop & Visual Artifacts (v0.9)** | Done | Toggle **Autonomous Agent (Zone 3 Sandbox)** in Chat (`/api/agent/run`): local GPUs run a multi-step `list_files` → `read_file` → `write_file` → `run_command` → `finish` loop inside a delete-after-use sandbox, harvest newly generated **Playwright screenshots & Python/matplotlib plots** inline (`/api/artifacts/*`), and present verified **Proposed Edits** with one-click **Apply to Zone 1**. |
 | **Zero-Setup Engine Auto-Installer** | Done | One-click **Auto-Install llama.cpp** right from the Model Hub banner — downloads the matching CUDA/Metal/Linux `llama-server` & `rpc-server` release into Zone 2 (`~/.cache/locail/bin/`) with zero global PATH pollution. |
 | **Built-in Vibe-Coding Edit / Apply Loop** | Done | Every code block in Chat has an **Apply to File** button (`/api/workspace/apply`) with optional **Zone 3 ephemeral pre-flight test verification** (only writes to Zone 1 if the sandbox test passes) + automatic Git Diff refresh. |
