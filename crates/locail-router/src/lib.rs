@@ -186,6 +186,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/gc", get(get_gc_audit))
         .route("/api/gc/sweep", post(post_gc_sweep))
         .route("/api/folders", get(get_allowed_folders).post(post_add_folder))
+        .route("/api/folders/pick", post(post_pick_folder))
         .route("/api/folders/remove", post(post_remove_folder))
         .route("/api/workspace/tree", get(get_workspace_tree))
         .route("/api/workspace/file", get(get_workspace_file))
@@ -1016,6 +1017,103 @@ async fn post_remove_folder(
     let folders: Vec<String> = guard.iter().map(|p| p.display().to_string()).collect();
     persist_allowed_folders(&state.zones.cache_root, &folders);
     Json(json!({ "folders": folders }))
+}
+
+/// Opens the native OS folder chooser (Finder on macOS, FolderBrowserDialog on Windows,
+/// zenity/kdialog on Linux) and immediately grants & persists the selected Zone 1 folder.
+async fn post_pick_folder(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let picked = open_native_folder_dialog()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let Some(raw_path) = picked else {
+        let folders: Vec<String> = state
+            .allowed_folders
+            .read()
+            .await
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        return Ok(Json(json!({ "cancelled": true, "folders": folders })));
+    };
+
+    let clean = raw_path.trim().trim_end_matches('/').trim_end_matches('\\');
+    let path = PathBuf::from(clean);
+    if !path.is_dir() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Selected path is not a directory: {}", path.display()),
+        ));
+    }
+
+    let mut guard = state.allowed_folders.write().await;
+    if !guard.contains(&path) {
+        guard.push(path.clone());
+    }
+    let folders: Vec<String> = guard.iter().map(|p| p.display().to_string()).collect();
+    persist_allowed_folders(&state.zones.cache_root, &folders);
+
+    Ok(Json(json!({
+        "cancelled": false,
+        "selected": path.display().to_string(),
+        "folders": folders
+    })))
+}
+
+async fn open_native_folder_dialog() -> Result<Option<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                r#"POSIX path of (choose folder with prompt "Select a project folder to grant to locAIl")"#,
+            ])
+            .output()
+            .await?;
+        if !out.status.success() {
+            return Ok(None); // User clicked Cancel
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if s.is_empty() { None } else { Some(s) });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps = r#"Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Select a project folder to grant to locAIl'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"#;
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", ps])
+            .output()
+            .await?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if s.is_empty() { None } else { Some(s) });
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for (bin, args) in [
+            ("zenity", vec!["--file-selection", "--directory", "--title=Select project folder for locAIl"]),
+            ("kdialog", vec!["--getexistingdirectory", "."]),
+        ] {
+            if let Ok(out) = Command::new(bin).args(&args).output().await {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    return Ok(if s.is_empty() { None } else { Some(s) });
+                }
+                return Ok(None);
+            }
+        }
+        anyhow::bail!("No native Linux folder picker found (install zenity or kdialog, or enter path manually)");
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Ok(None)
+    }
 }
 
 fn persist_allowed_folders(cache_root: &std::path::Path, folders: &[String]) {

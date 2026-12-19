@@ -8,31 +8,39 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- LEFT NAVIGATION RAIL (Unsloth Studio inspired) -->
+    <!-- LEFT NAVIGATION RAIL -->
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-logo">L</div>
+        <div class="brand-logo">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+        </div>
         <div>
           <div class="brand-name">locAIl Studio</div>
-          <div class="brand-sub" id="appVersion">v0.6.0 · MIT</div>
+          <div class="brand-sub" id="appVersion">v0.9.2 · MIT</div>
         </div>
       </div>
 
+      <div class="nav-label">Workspace</div>
       <nav class="nav-list">
         <button class="nav-item active" data-view="chat" onclick="switchView('chat', this)">
-          <span class="nav-icon">💬</span><span>Chat &amp; Vibe Code</span>
+          <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>Chat &amp; Vibe Code</span>
         </button>
         <button class="nav-item" data-view="models" onclick="switchView('models', this)">
-          <span class="nav-icon">📦</span><span>Model Hub</span>
+          <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+          <span>Model Hub</span>
         </button>
         <button class="nav-item" data-view="mesh" onclick="switchView('mesh', this)">
-          <span class="nav-icon">⚡</span><span>Compute Mesh</span>
+          <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
+          <span>Compute Mesh</span>
         </button>
         <button class="nav-item" data-view="sandboxes" onclick="switchView('sandboxes', this)">
-          <span class="nav-icon">🧪</span><span>Sandboxes &amp; Tests</span>
+          <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          <span>Sandboxes &amp; Tests</span>
         </button>
         <button class="nav-item" data-view="storage" onclick="switchView('storage', this)">
-          <span class="nav-icon">🧹</span><span>Storage &amp; Connect</span>
+          <svg class="nav-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span>Folders &amp; Connect</span>
         </button>
       </nav>
 
@@ -43,37 +51,42 @@
             <strong id="clusterHeadline">Scanning LAN...</strong>
           </div>
           <div class="cluster-card-meta" id="clusterMeta">0 GB idle VRAM</div>
-          <div class="cluster-card-meta" id="llmMiniStatus" style="margin-top:4px;">LLM: Stopped</div>
-          <button class="btn-sm btn-ghost" style="width:100%;margin-top:8px;" onclick="shutdownDaemon()">Quit locAIl Daemon</button>
+          <div class="cluster-card-meta" id="llmMiniStatus" style="margin-top:3px;">LLM: Idle</div>
+          <button class="btn-sm btn-ghost" style="width:100%;margin-top:10px;" onclick="shutdownDaemon()">Quit Daemon</button>
         </div>
       </div>
     </aside>
 
-    <!-- MAIN CONTENT AREA -->
+    <!-- MAIN WORKSPACE -->
     <main class="workspace">
       <!-- VIEW 1: CHAT & VIBE CODE -->
       <section id="view-chat" class="view active">
         <div class="topbar">
           <div class="topbar-left">
-            <select id="chatMode" class="select-pill" onchange="updateChatReadiness()">
-              <option value="chat">💬 Chat Mode</option>
-              <option value="agent">🤖 Autonomous Agent (Zone 3 Sandbox)</option>
-            </select>
+            <div class="segmented" role="group" aria-label="Execution Mode">
+              <button class="seg-btn active" id="modeChatBtn" onclick="setChatMode('chat')">Chat</button>
+              <button class="seg-btn" id="modeAgentBtn" onclick="setChatMode('agent')">Autonomous Agent</button>
+            </div>
+
             <select id="chatModel" class="select-pill" onchange="updateChatReadiness()">
-              <option value="coder-fast">⚡ Local GPU: coder-fast</option>
-              <option value="reasoning-large">🧠 Local GPU: reasoning-large</option>
-              <option value="vision-gui">👁️ Local GPU: vision-gui</option>
-              <option value="claude">✦ Claude Code (claude -p)</option>
-              <option value="agy">✦ Antigravity (agy -p)</option>
+              <option value="coder-fast">Local GPU · coder-fast</option>
+              <option value="reasoning-large">Local GPU · reasoning-large</option>
+              <option value="vision-gui">Local GPU · vision-gui</option>
+              <option value="claude">Claude Code (claude -p)</option>
+              <option value="agy">Antigravity (agy -p)</option>
             </select>
             <span id="backendStatusBadge" class="badge BUSY">Checking...</span>
-            <select id="chatWorkspace" class="select-pill" onchange="loadWorkspaceInspector()">
-              <option value="">No workspace attached</option>
-            </select>
           </div>
+
           <div class="topbar-right">
-            <button class="btn-ghost" onclick="toggleInspector()">Toggle Workspace Panel</button>
-            <button class="btn-ghost" onclick="clearChat()">New Chat</button>
+            <div class="ws-picker-group">
+              <select id="chatWorkspace" class="select-pill" onchange="loadWorkspaceInspector()">
+                <option value="">No folder selected</option>
+              </select>
+              <button class="btn-sm" onclick="pickNativeFolder(true)" title="Open native OS folder picker">+ Choose Folder</button>
+            </div>
+            <button class="btn-ghost btn-sm" onclick="toggleInspector()">Inspector</button>
+            <button class="btn-ghost btn-sm" onclick="clearChat()">New Chat</button>
           </div>
         </div>
 
@@ -81,12 +94,32 @@
           <div class="chat-main">
             <div id="chatLog" class="chat-log">
               <div class="empty-state">
+                <div class="empty-badge">Zero-Clutter · Multi-GPU · Local-First</div>
                 <div class="empty-title">What are we building today?</div>
-                <div class="empty-sub">Route seamlessly across your idle local GPUs, pooled VRAM mode, or your local Claude Code &amp; Antigravity subscriptions.</div>
+                <div class="empty-sub">Attach a project folder, route across your idle local GPUs or installed CLIs, and run verified edits inside delete-after-use Zone 3 sandboxes.</div>
+
+                <div class="onboard-grid">
+                  <button class="onboard-card" onclick="pickNativeFolder(true)">
+                    <div class="onboard-step">Step 1</div>
+                    <div class="onboard-head">Choose a Project Folder</div>
+                    <div class="meta">Opens your native OS folder picker to grant Zone 1 access.</div>
+                  </button>
+                  <button class="onboard-card" onclick="goToModelHub()">
+                    <div class="onboard-step">Step 2</div>
+                    <div class="onboard-head">Start a Local Model</div>
+                    <div class="meta">Download a GGUF in Model Hub or switch to Claude / Antigravity.</div>
+                  </button>
+                  <button class="onboard-card" onclick="setChatMode('agent')">
+                    <div class="onboard-step">Step 3</div>
+                    <div class="onboard-head">Try Autonomous Agent</div>
+                    <div class="meta">Runs edits, Python scripts &amp; Playwright tests safely in Zone 3.</div>
+                  </button>
+                </div>
+
                 <div class="quick-prompts">
-                  <button class="chip" onclick="usePrompt('Write a fast Python script using DuckDB to profile a CSV file and print anomalies.')">Data analysis script</button>
-                  <button class="chip" onclick="usePrompt('Write a Playwright end-to-end test that checks login, navigation, and console errors.')">Playwright E2E test</button>
-                  <button class="chip" onclick="usePrompt('Review my attached file for bugs, edge cases, and performance improvements.')">Review attached file</button>
+                  <button class="chip" onclick="usePrompt('Write a Python script using DuckDB to profile a CSV file and save a chart to summary.png.')">Data analysis + plot</button>
+                  <button class="chip" onclick="usePrompt('Write a Playwright E2E test that verifies page load, navigation, and zero console errors.')">Playwright E2E test</button>
+                  <button class="chip" onclick="usePrompt('Review the attached file for bugs, edge cases, and cleaner architecture.')">Review attached file</button>
                 </div>
               </div>
             </div>
@@ -95,20 +128,25 @@
               <div id="setupPromptBanner" class="setup-banner" style="display:none;"></div>
               <div id="attachedContextBar" class="attached-bar" style="display:none;"></div>
               <div class="composer">
-                <textarea id="chatInput" placeholder="Message locAIl... (Cmd/Ctrl + Enter to send)" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter')sendMessage()"></textarea>
+                <textarea id="chatInput" placeholder="Message locAIl... (⌘/Ctrl + Enter to send)" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter')sendMessage()"></textarea>
                 <button id="sendBtn" class="btn-primary send-btn" onclick="sendMessage()">Send</button>
               </div>
             </div>
           </div>
 
-          <!-- RIGHT WORKSPACE INSPECTOR (File tree + Code Preview + Git Diff) -->
+          <!-- RIGHT WORKSPACE INSPECTOR -->
           <aside id="workspaceInspector" class="inspector">
             <div class="inspector-tabs">
               <button class="ins-tab active" onclick="switchInspectorTab('files', this)">Files</button>
               <button class="ins-tab" onclick="switchInspectorTab('diff', this)">Git Diff</button>
             </div>
             <div id="ins-files" class="ins-pane active">
-              <div id="fileTree" class="file-tree">Select or grant a Zone 1 folder to browse files.</div>
+              <div id="fileTree" class="file-tree">
+                <div class="empty-ins">
+                  <p class="meta">No folder selected yet.</p>
+                  <button class="btn-sm btn-primary" onclick="pickNativeFolder(true)">+ Choose Folder</button>
+                </div>
+              </div>
               <div id="filePreviewWrap" class="file-preview-wrap" style="display:none;">
                 <div class="row" style="margin-bottom:6px;">
                   <strong id="filePreviewName" style="font-size:12px;"></strong>
@@ -120,9 +158,9 @@
             <div id="ins-diff" class="ins-pane">
               <div class="row" style="margin-bottom:8px;">
                 <span class="meta">Live git status &amp; diff</span>
-                <button class="btn-sm" onclick="refreshInspectorDiff()">Refresh Diff</button>
+                <button class="btn-sm" onclick="refreshInspectorDiff()">Refresh</button>
               </div>
-              <pre id="inspectorDiffOut" class="code-box">Select a granted workspace to inspect git diff.</pre>
+              <pre id="inspectorDiffOut" class="code-box">Select a folder to inspect git diff.</pre>
             </div>
           </aside>
         </div>
@@ -133,7 +171,7 @@
         <div class="view-header">
           <div>
             <h2>Model Hub</h2>
-            <p class="meta">Search Hugging Face GGUF models with live hardware fit checks, download into Zone 4, or launch across your idle GPU pool.</p>
+            <p class="meta">Browse Hugging Face GGUF models with real-time VRAM fit badges, download to Zone 4, or pool across all idle LAN GPUs.</p>
           </div>
           <div class="row" style="margin:0;">
             <button class="btn-ghost" onclick="stopLlm()">Stop Local LLM</button>
@@ -151,14 +189,14 @@
               <button class="btn-primary" onclick="searchHf()">Search</button>
             </div>
             <div class="chips-row">
+              <button class="chip" onclick="quickHf('Qwen2.5-Coder-7B GGUF')">Coding 7B</button>
               <button class="chip" onclick="quickHf('Qwen2.5-Coder-14B GGUF')">Coding 14B</button>
               <button class="chip" onclick="quickHf('Qwen2.5-Coder-32B GGUF')">Coding 32B</button>
               <button class="chip" onclick="quickHf('Qwen2.5-VL-7B GGUF')">Vision / GUI</button>
               <button class="chip" onclick="quickHf('DeepSeek-R1-Distill GGUF')">Reasoning</button>
-              <button class="chip" onclick="quickHf('Gemma-3 GGUF')">Gemma 3</button>
             </div>
             <div id="hfDownloads"></div>
-            <div id="hfResults" class="meta">Click <b>Search</b> or pick a category chip to browse GGUF models with live fit badges.</div>
+            <div id="hfResults" class="meta">Click <b>Search</b> or pick a category chip to browse GGUF models with live hardware fit badges.</div>
           </div>
 
           <div class="panel">
@@ -166,13 +204,13 @@
             <div id="peerModels" class="meta">Scanning LAN peers...</div>
 
             <div class="divider"></div>
-            <div class="panel-title">Manual Launch (Local .gguf Path)</div>
+            <div class="panel-title">Launch Any Local .gguf File</div>
             <div class="search-row">
               <input id="modelPath" placeholder="/path/to/model.gguf or C:\models\model.gguf" />
             </div>
-            <div class="row" style="margin-top:8px;">
+            <div class="row" style="margin-top:10px;">
               <button onclick="startLocalFromInput()">Run Local</button>
-              <button class="btn-primary" onclick="poolFromInput()">⚡ Pool All Idle GPUs</button>
+              <button class="btn-primary" onclick="poolFromInput()">Pool All Idle GPUs</button>
             </div>
           </div>
         </div>
@@ -183,50 +221,52 @@
         <div class="view-header">
           <div>
             <h2>Compute Mesh</h2>
-            <p class="meta">Symmetric peer-to-peer cluster. Gaming/busy GPUs are skipped and auto-evicted automatically.</p>
+            <p class="meta">Symmetric peer-to-peer GPU discovery. Busy or gaming GPUs are automatically skipped and VRAM is auto-evicted.</p>
           </div>
           <div class="row" style="margin:0;">
-            <button class="btn-ghost" onclick="refresh()">Refresh Telemetry</button>
+            <button class="btn-ghost" onclick="refresh()">Refresh</button>
             <button class="btn-danger" onclick="stopPool()">Evict / Stop Pool</button>
           </div>
         </div>
         <div id="nodes" class="mesh-grid">Loading compute nodes...</div>
       </section>
 
-      <!-- VIEW 4: SANDBOXES & AUTOMATED TESTS -->
+      <!-- VIEW 4: SANDBOXES & TESTS -->
       <section id="view-sandboxes" class="view">
         <div class="view-header">
           <div>
             <h2>Ephemeral Sandboxes &amp; Test Runner</h2>
-            <p class="meta">Runs in isolated Zone 3 sandboxes (<code>cmd /C</code> on Windows, <code>sh -c</code> on macOS/Linux) and deletes immediately after use.</p>
+            <p class="meta">Executes in isolated Zone 3 sandboxes (<code>cmd /C</code> on Windows, <code>sh -c</code> on macOS/Linux) and deletes immediately after use.</p>
           </div>
         </div>
 
         <div class="panel">
-          <div class="two-col" style="margin-bottom:10px;">
+          <div class="two-col" style="margin-bottom:12px;">
             <div>
               <label class="field-label">Execution Mode / Test Preset</label>
               <select id="runMode" style="width:100%">
-                <option value="remote">⚡ Dispatch to Best IDLE GPU Peer (Data / PyTorch / CLI)</option>
-                <option value="cli">Test Preset: CLI Suite</option>
-                <option value="web-playwright">Test Preset: Web App (Playwright)</option>
-                <option value="desktop-gui">Test Preset: Native Desktop GUI</option>
-                <option value="mobile-android">Test Preset: Mobile Android (adb)</option>
-                <option value="mobile-ios">Test Preset: Mobile iOS (simctl)</option>
+                <option value="remote">Dispatch to Best IDLE GPU Peer (Data / PyTorch / CLI)</option>
+                <option value="cli">Test Preset · CLI Suite</option>
+                <option value="web-playwright">Test Preset · Web App (Playwright)</option>
+                <option value="desktop-gui">Test Preset · Native Desktop GUI</option>
+                <option value="mobile-android">Test Preset · Mobile Android (adb)</option>
+                <option value="mobile-ios">Test Preset · Mobile iOS (simctl)</option>
               </select>
             </div>
             <div>
               <label class="field-label">Optional Zone 1 Workspace</label>
-              <input id="runWorkspace" style="width:100%" placeholder="/path/to/project (cloned via APFS CoW / reflink)" />
+              <select id="runWorkspace" style="width:100%">
+                <option value="">No workspace (empty sandbox)</option>
+              </select>
             </div>
           </div>
           <label class="field-label">Command</label>
           <div class="search-row">
-            <input id="runCmd" placeholder="e.g. nvidia-smi   or   python -c 'import torch; print(torch.cuda.is_available())'" onkeydown="if(event.key==='Enter')runEphemeralJob()" />
+            <input id="runCmd" placeholder="e.g. nvidia-smi  or  python3 -c 'print(1+1)'" onkeydown="if(event.key==='Enter')runEphemeralJob()" />
             <button class="btn-primary" onclick="runEphemeralJob()">Run Ephemeral</button>
           </div>
           <div id="runMetaRow" class="row" style="margin-top:12px; display:none;"></div>
-          <pre id="runOut" class="code-box" style="margin-top:8px;">Ready. Zone 3 sandbox is automatically deleted on exit.</pre>
+          <pre id="runOut" class="code-box" style="margin-top:10px;">Ready. Zone 3 sandbox is automatically deleted on exit.</pre>
         </div>
 
         <div class="panel">
@@ -235,52 +275,81 @@
         </div>
       </section>
 
-      <!-- VIEW 5: STORAGE & CONNECT -->
+      <!-- VIEW 5: FOLDERS, STORAGE & CONNECT -->
       <section id="view-storage" class="view">
         <div class="view-header">
           <div>
-            <h2>Zero-Clutter Storage &amp; External Integrations</h2>
+            <h2>Folders, Zero-Clutter Storage &amp; Connect</h2>
             <p class="meta">Zone 1 (your code &amp; data) is strictly isolated and never touched by garbage collection.</p>
           </div>
-          <button class="btn-primary" onclick="sweepGc()">🧹 Sweep Zone 3 Caches</button>
+          <button class="btn-primary" onclick="sweepGc()">Sweep Zone 3 Caches</button>
         </div>
 
         <div class="two-col">
           <div class="panel">
+            <div class="row" style="margin-bottom:12px;">
+              <div class="panel-title" style="margin:0;">Granted Zone 1 Folders</div>
+              <button class="btn-primary btn-sm" onclick="pickNativeFolder(false)">+ Choose Folder...</button>
+            </div>
+            <div id="folders" class="meta">No folders granted yet.</div>
+
+            <details style="margin-top:12px;">
+              <summary class="meta" style="cursor:pointer;">Or enter a folder path manually (headless / SSH)</summary>
+              <div class="search-row" style="margin-top:8px;">
+                <input id="folderInput" placeholder="/Users/you/Projects/my-app" onkeydown="if(event.key==='Enter')addFolder()" />
+                <button onclick="addFolder()">Grant Path</button>
+              </div>
+            </details>
+
+            <div class="divider"></div>
             <div class="panel-title">4-Zone Storage Audit</div>
             <div id="gcCards" class="stat-grid">Loading...</div>
-            <div class="divider"></div>
-            <div class="panel-title">Granted Zone 1 Folders</div>
-            <div class="search-row">
-              <input id="folderInput" placeholder="/Users/you/Projects/my-app" onkeydown="if(event.key==='Enter')addFolder()" />
-              <button class="btn-primary" onclick="addFolder()">Grant</button>
-            </div>
-            <div id="folders" class="meta" style="margin-top:10px;">No folders granted yet.</div>
           </div>
 
           <div class="panel">
-            <div class="panel-title">Connect External Agents &amp; Harnesses</div>
+            <div class="panel-title">Connect External Agents &amp; Desktop Apps</div>
             <label class="field-label">OpenAI-Compatible Endpoint (OpenCode, Cline, Goose, Open WebUI)</label>
             <div class="copy-row">
               <code id="openaiUrl">http://127.0.0.1:7777/v1</code>
               <button class="btn-sm" onclick="copyEl('openaiUrl')">Copy</button>
             </div>
 
-            <label class="field-label" style="margin-top:14px;">Claude Code MCP Registration</label>
+            <label class="field-label" style="margin-top:14px;">Claude Code CLI Registration</label>
             <div class="copy-row">
               <code id="claudeMcpCmd">claude mcp add locail -- locail mcp</code>
               <button class="btn-sm" onclick="copyEl('claudeMcpCmd')">Copy</button>
             </div>
 
             <label class="field-label" style="margin-top:14px;">Claude Desktop App / Antigravity / OpenCode / Cursor MCP JSON</label>
-            <div class="meta" style="margin-bottom:6px;">Claude Desktop macOS path: <code>~/Library/Application Support/Claude/claude_desktop_config.json</code></div>
+            <div class="meta" style="margin-bottom:6px;">Claude Desktop macOS: <code>~/Library/Application Support/Claude/claude_desktop_config.json</code></div>
             <pre id="mcpJsonSnippet" class="code-box"></pre>
-            <button class="btn-sm" style="margin-top:6px;" onclick="copyEl('mcpJsonSnippet')">Copy JSON</button>
+            <button class="btn-sm" style="margin-top:8px;" onclick="copyEl('mcpJsonSnippet')">Copy JSON</button>
           </div>
         </div>
       </section>
     </main>
   </div>
+
+  <!-- APPLY-TO-FILE MODAL (Replaces browser prompt()) -->
+  <div id="applyModal" class="modal-backdrop" style="display:none;">
+    <div class="modal-card">
+      <div class="row" style="margin-bottom:12px;">
+        <strong>Apply Code to Zone 1 File</strong>
+        <button class="btn-sm btn-ghost" onclick="closeApplyModal()">✕</button>
+      </div>
+      <label class="field-label">Target Relative File Path</label>
+      <input id="applyRelPath" style="width:100%;margin-bottom:12px;" placeholder="src/main.py" />
+      <label class="field-label">Optional Zone 3 Pre-Flight Test Command (verifies in sandbox before writing)</label>
+      <input id="applyTestCmd" style="width:100%;margin-bottom:14px;" placeholder="e.g. pytest  or  cargo test  (leave blank to apply directly)" />
+      <div class="row" style="justify-content:flex-end;">
+        <button class="btn-ghost" onclick="closeApplyModal()">Cancel</button>
+        <button class="btn-primary" onclick="confirmApplyModal()">Apply Changes</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST CONTAINER -->
+  <div id="toastStack" class="toast-stack"></div>
 
   <script src="/assets/app.js"></script>
 </body>

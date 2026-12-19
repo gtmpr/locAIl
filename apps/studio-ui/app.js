@@ -2,12 +2,30 @@ let latestPeers = [];
 let chatHistory = [];
 let currentPreviewFile = null;
 let attachedContext = null;
+let chatMode = 'chat';
+let pendingApplyCodeId = null;
+
+function toast(msg, kind = 'ok') {
+  const stack = document.getElementById('toastStack');
+  const el = document.createElement('div');
+  el.className = 'toast ' + kind;
+  el.textContent = msg;
+  stack.appendChild(el);
+  setTimeout(() => el.remove(), 3800);
+}
 
 function switchView(id, btn) {
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
   document.getElementById('view-' + id).classList.add('active');
   if (btn) btn.classList.add('active');
+}
+
+function setChatMode(mode) {
+  chatMode = mode;
+  document.getElementById('modeChatBtn').classList.toggle('active', mode === 'chat');
+  document.getElementById('modeAgentBtn').classList.toggle('active', mode === 'agent');
+  updateChatReadiness();
 }
 
 function switchInspectorTab(id, btn) {
@@ -43,7 +61,7 @@ function renderMarkdown(md) {
       return `<div class="code-block-wrap">
         <div style="position:absolute;top:6px;right:6px;display:flex;gap:5px;">
           <button class="btn-sm" onclick="copyEl('${cid}')">Copy</button>
-          <button class="btn-sm btn-primary" onclick="applyCodeBlock('${cid}')">Apply to File</button>
+          <button class="btn-sm btn-primary" onclick="openApplyModal('${cid}')">Apply to File</button>
         </div>
         <pre id="${cid}" class="code-box">${escapeHtml(code)}</pre>
       </div>`;
@@ -55,40 +73,58 @@ function renderMarkdown(md) {
   }).join('');
 }
 
-async function applyCodeBlock(cid) {
+function openApplyModal(cid) {
   const ws = document.getElementById('chatWorkspace').value;
-  if (!ws) return alert('Select a granted Zone 1 workspace in the top bar first.');
-  const el = document.getElementById(cid);
-  if (!el) return;
-  const defaultPath = currentPreviewFile ? currentPreviewFile.path : '';
-  const rel = prompt('Target relative file path inside workspace:', defaultPath);
-  if (!rel || !rel.trim()) return;
-  const testCmd = prompt('Optional Zone 3 pre-flight test command (leave blank to apply directly):', '') || null;
+  if (!ws) {
+    toast('Choose a project folder first (+ Choose Folder in top bar).', 'err');
+    return;
+  }
+  pendingApplyCodeId = cid;
+  document.getElementById('applyRelPath').value = currentPreviewFile ? currentPreviewFile.path : '';
+  document.getElementById('applyTestCmd').value = '';
+  document.getElementById('applyModal').style.display = 'flex';
+  document.getElementById('applyRelPath').focus();
+}
 
+function closeApplyModal() {
+  pendingApplyCodeId = null;
+  document.getElementById('applyModal').style.display = 'none';
+}
+
+async function confirmApplyModal() {
+  const ws = document.getElementById('chatWorkspace').value;
+  const rel = document.getElementById('applyRelPath').value.trim();
+  const testCmd = document.getElementById('applyTestCmd').value.trim() || null;
+  const el = document.getElementById(pendingApplyCodeId);
+  if (!ws || !rel || !el) return toast('Enter a target relative file path.', 'err');
+
+  closeApplyModal();
+  toast(testCmd ? 'Verifying in Zone 3 sandbox...' : 'Applying changes...');
   const r = await fetch('/api/workspace/apply', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       workspace: ws,
-      relative_path: rel.trim(),
+      relative_path: rel,
       content: el.textContent || '',
-      test_command: testCmd && testCmd.trim() ? testCmd.trim() : null
+      test_command: testCmd
     })
   });
-  if (!r.ok) return alert('Apply failed: ' + await r.text());
+  if (!r.ok) return toast('Apply failed: ' + await r.text(), 'err');
   const res = await r.json();
   if (!res.applied) {
-    alert(`Pre-flight Zone 3 test failed (exit ${res.exit_code}). Zone 1 file was NOT modified.\n\n${res.stderr || res.stdout}`);
+    toast(`Pre-flight Zone 3 test failed (exit ${res.exit_code}). Zone 1 untouched.`, 'err');
     return;
   }
   await loadWorkspaceInspector();
   await refreshInspectorDiff();
-  alert(`Applied to ${res.relative_path}! Check the Git Diff tab on the right.`);
+  toast(`Applied to ${res.relative_path}!`);
 }
 
 async function installEngine() {
+  toast('Starting llama.cpp auto-install into Zone 2...');
   const r = await fetch('/api/engine/install', { method: 'POST' });
-  if (!r.ok) alert('Engine install failed: ' + await r.text());
+  if (!r.ok) toast('Install failed: ' + await r.text(), 'err');
   await refresh();
 }
 
@@ -96,6 +132,7 @@ function copyEl(id) {
   const el = document.getElementById(id);
   if (!el) return;
   navigator.clipboard.writeText(el.textContent || '');
+  toast('Copied to clipboard');
 }
 
 function computeFitBadge(sizeGb) {
@@ -139,49 +176,70 @@ function updateChatReadiness() {
   const readyLlm = getReadyLlmNode();
   const clis = getLocalCliAdapters();
 
+  if (chatMode === 'agent' && (model === 'claude' || model === 'agy')) {
+    badge.className = 'badge BUSY';
+    badge.textContent = 'Select a Local GPU model for Agent mode';
+    banner.style.display = 'flex';
+    banner.innerHTML = `<span><b>Autonomous Agent (Zone 3)</b> runs on local GPU models. Switch to <b>Chat</b> for Claude/Antigravity, or pick a local GPU model.</span>
+      <button class="btn-sm btn-primary" onclick="setChatMode('chat')">Switch to Chat</button>`;
+    sendBtn.disabled = true;
+    return;
+  }
+
   if (model === 'claude' || model === 'agy') {
     const ok = clis.has(model);
     badge.className = 'badge ' + (ok ? 'IDLE' : 'OFFLINE');
-    badge.textContent = ok ? `Ready (${model} CLI)` : `${model} CLI not detected`;
+    badge.textContent = ok ? `Ready (${model})` : `${model} not found`;
     if (!ok) {
       banner.style.display = 'flex';
-      banner.innerHTML = `<span><b>${model}</b> CLI was not detected on PATH. Install it or switch to a local GPU model.</span>
-        <div style="display:flex;gap:6px;"><button class="btn-sm btn-primary" onclick="goToModelHub()">Open Model Hub →</button></div>`;
+      banner.innerHTML = `<span><b>${model}</b> CLI was not detected on PATH. Start a local GPU model in Model Hub or configure the CLI.</span>
+        <button class="btn-sm btn-primary" onclick="goToModelHub()">Open Model Hub →</button>`;
       sendBtn.disabled = true;
-      input.placeholder = `${model} CLI not detected — configure it or switch backend above.`;
+      input.placeholder = `${model} not detected — open Model Hub or switch backend above.`;
     } else {
       banner.style.display = 'none';
       sendBtn.disabled = false;
-      input.placeholder = `Message ${model}... (Cmd/Ctrl + Enter to send)`;
+      input.placeholder = `Message ${model}... (⌘/Ctrl + Enter to send)`;
     }
     return;
   }
 
-  // Local GPU backend selected
   if (readyLlm) {
     badge.className = 'badge IDLE';
-    badge.textContent = `Ready on ${readyLlm.name}`;
+    badge.textContent = `Ready · ${readyLlm.name}`;
     banner.style.display = 'none';
     sendBtn.disabled = false;
-    input.placeholder = `Message ${model} on ${readyLlm.name}... (Cmd/Ctrl + Enter to send)`;
+    input.placeholder = chatMode === 'agent'
+      ? `Describe an autonomous task for ${readyLlm.name} (runs safely in Zone 3)...`
+      : `Message ${model} on ${readyLlm.name}... (⌘/Ctrl + Enter to send)`;
   } else {
     badge.className = 'badge BUSY';
     badge.textContent = 'No local LLM running';
     const quickButtons = [
-      `<button class="btn-sm btn-primary" onclick="goToModelHub()">Download / Start Local Model →</button>`
+      `<button class="btn-sm btn-primary" onclick="goToModelHub()">Download / Start Model →</button>`
     ];
-    if (clis.has('claude')) {
-      quickButtons.push(`<button class="btn-sm" onclick="selectBackend('claude')">Use Claude Code</button>`);
-    }
-    if (clis.has('agy')) {
-      quickButtons.push(`<button class="btn-sm" onclick="selectBackend('agy')">Use Antigravity</button>`);
-    }
+    if (clis.has('claude')) quickButtons.push(`<button class="btn-sm" onclick="setChatMode('chat');selectBackend('claude')">Use Claude Code</button>`);
+    if (clis.has('agy')) quickButtons.push(`<button class="btn-sm" onclick="setChatMode('chat');selectBackend('agy')">Use Antigravity</button>`);
     banner.style.display = 'flex';
-    banner.innerHTML = `<span><b>No local LLM is running yet</b> on any idle GPU. Start a model in Model Hub or switch to an installed CLI:</span>
+    banner.innerHTML = `<span><b>No local LLM is running yet.</b> Launch one in Model Hub or switch to an installed CLI:</span>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">${quickButtons.join('')}</div>`;
     sendBtn.disabled = true;
-    input.placeholder = 'Start a local model in Model Hub or switch to Claude/Antigravity above...';
+    input.placeholder = 'Start a local model in Model Hub or switch to Claude / Antigravity above...';
   }
+}
+
+async function pickNativeFolder(selectInChat) {
+  toast('Opening native folder selector...');
+  const r = await fetch('/api/folders/pick', { method: 'POST' });
+  if (!r.ok) return toast('Folder picker failed: ' + await r.text(), 'err');
+  const data = await r.json();
+  if (data.cancelled) return;
+  await refresh();
+  if (selectInChat && data.selected) {
+    document.getElementById('chatWorkspace').value = data.selected;
+    await loadWorkspaceInspector();
+  }
+  toast('Granted folder: ' + data.selected);
 }
 
 async function refresh() {
@@ -198,7 +256,6 @@ async function refresh() {
     latestPeers = peers;
     updateChatReadiness();
 
-    // Sidebar summary
     const idleCount = peers.filter(n => n.status === 'IDLE').length;
     const busyCount = peers.filter(n => n.status === 'BUSY').length;
     const totalIdleGb = peers.filter(n => n.status === 'IDLE')
@@ -210,7 +267,6 @@ async function refresh() {
       ? `LLM: Running (pid ${llm.llm_pid})`
       : (llm.rpc_worker_running ? `RPC Worker: :${llm.rpc_worker_port}` : 'LLM: Idle');
 
-    // Engine readiness banner with one-click auto-installer
     const banner = document.getElementById('engineBanner');
     const ist = eng.install_state || {};
     if (!eng.llama_server_installed) {
@@ -221,29 +277,27 @@ async function refresh() {
         </div>`;
       } else {
         banner.innerHTML = `<div class="row" style="margin:0;">
-          <span><b>Local inference engine (<code>llama-server</code>) not detected.</b> Auto-install official CUDA/Metal binaries into Zone 2 (<code>~/.cache/locail/bin</code>)${ist.error ? ' — Error: ' + escapeHtml(ist.error) : ''}</span>
-          <button class="btn-sm btn-primary" onclick="installEngine()">⚡ Auto-Install llama.cpp</button>
+          <span><b>Local inference engine (<code>llama-server</code>) not detected.</b> Auto-install official CUDA/Metal binaries into Zone 2${ist.error ? ' — ' + escapeHtml(ist.error) : ''}</span>
+          <button class="btn-sm btn-primary" onclick="installEngine()">Auto-Install llama.cpp</button>
         </div>`;
       }
     } else {
       banner.style.display = 'none';
     }
 
-    // External integrations
     document.getElementById('openaiUrl').textContent = eng.openai_base_url;
     document.getElementById('claudeMcpCmd').textContent = `claude mcp add locail -- "${eng.exe_path}" mcp`;
     document.getElementById('mcpJsonSnippet').textContent = JSON.stringify({
       mcpServers: { locail: { command: eng.exe_path, args: ['mcp'] } }
     }, null, 2);
 
-    // Compute Mesh Cards
     document.getElementById('nodes').innerHTML = peers.map(n => {
       const gpus = (n.gpus || []).map(g => {
         const used = Math.max(0, g.total_vram_gb - g.free_vram_gb);
         const pct = g.total_vram_gb > 0 ? Math.min(100, (used / g.total_vram_gb) * 100) : 0;
         return `<div class="meta"><b>${g.name}</b> <span style="float:right;font-family:var(--mono)">${g.free_vram_gb.toFixed(1)} / ${g.total_vram_gb.toFixed(1)} GB free</span></div>
                 <div class="bar"><div style="width:${pct}%"></div></div>
-                <div class="meta" style="margin-top:-6px;margin-bottom:8px;">Utilization: ${g.utilization_pct}% · Vendor: ${g.vendor.toUpperCase()}</div>`;
+                <div class="meta" style="margin-top:-6px;margin-bottom:8px;">Utilization: ${g.utilization_pct}% · ${g.vendor.toUpperCase()}</div>`;
       }).join('');
       return `<div class="panel" style="margin-bottom:0">
         <div class="row" style="margin-bottom:6px">
@@ -251,18 +305,17 @@ async function refresh() {
           <span class="badge ${n.status}">${n.status}</span>
         </div>
         <div class="meta" style="margin-bottom:10px;font-family:var(--mono)">${n.os}/${n.arch} · weight=${(n.priority_weight || 1).toFixed(1)} · ${n.endpoint}</div>
-        ${n.status_reason ? `<div class="meta" style="color:var(--amber);margin-bottom:8px;">⚠ ${n.status_reason}</div>` : ''}
+        ${n.status_reason ? `<div class="meta" style="color:var(--amber);margin-bottom:8px;">${n.status_reason}</div>` : ''}
         ${gpus}
-        <div class="meta" style="padding-top:6px;border-top:1px solid var(--border);">
+        <div class="meta" style="padding-top:8px;border-top:1px solid var(--border);">
           LLM: <b>${n.llm_reachable ? 'Ready' : 'Stopped'}</b> &nbsp;·&nbsp; CLIs: <b>${(n.cli_adapters || []).join(', ') || 'none'}</b>
         </div>
       </div>`;
     }).join('');
 
-    // Downloads
     const dls = dlData.downloads || [];
     document.getElementById('hfDownloads').innerHTML = dls.length ? dls.map(d =>
-      `<div style="margin-bottom:10px;padding:9px;background:#0a0e14;border:1px solid var(--border);border-radius:8px;">
+      `<div style="margin-bottom:10px;padding:10px;background:#080b10;border:1px solid var(--border);border-radius:9px;">
         <div class="row" style="margin-bottom:4px;">
           <span style="font-size:12px;"><b>${d.filename}</b> · ${d.status}</span>
           <span class="meta" style="font-family:var(--mono)">${d.pct}% · ${d.speed_mb_s} MB/s</span>
@@ -272,11 +325,10 @@ async function refresh() {
       </div>`
     ).join('') : '';
 
-    // Peer Models
     const pm = modelsData.peers || [];
     const modelRows = pm.flatMap(p => (p.files || []).map(f => {
       const escPath = f.relative_path.replace(/'/g, "\\'");
-      return `<div class="row" style="padding:8px 0;border-bottom:1px solid var(--border);">
+      return `<div class="row" style="padding:9px 0;border-bottom:1px solid var(--border);">
         <div>
           <b style="font-size:13px">${f.relative_path}</b>
           <div class="meta">${fmtBytes(f.size_bytes)} on ${p.node} ${computeFitBadge(f.size_bytes / 1073741824)}</div>
@@ -292,29 +344,34 @@ async function refresh() {
       ? modelRows.join('')
       : 'No cached .gguf models in Zone 4 yet. Search & download one on the left.';
 
-    // Folders dropdown + pills
     const fl = foldersData.folders || [];
     const wsSel = document.getElementById('chatWorkspace');
+    const runWsSel = document.getElementById('runWorkspace');
     const prevWs = wsSel.value;
-    wsSel.innerHTML = `<option value="">No workspace attached</option>` +
-      fl.map(p => `<option value="${escapeHtml(p)}" ${p === prevWs ? 'selected' : ''}>📁 ${escapeHtml(p)}</option>`).join('');
+    const prevRunWs = runWsSel.value;
+    const opts = fl.map(p => {
+      const shortName = p.split(/[\\/]/).filter(Boolean).pop() || p;
+      return `<option value="${escapeHtml(p)}">${escapeHtml(shortName)} (${escapeHtml(p)})</option>`;
+    }).join('');
+    wsSel.innerHTML = `<option value="">No folder selected</option>` + opts;
+    if (fl.includes(prevWs)) wsSel.value = prevWs;
+    runWsSel.innerHTML = `<option value="">No workspace (empty sandbox)</option>` + opts;
+    if (fl.includes(prevRunWs)) runWsSel.value = prevRunWs;
 
     document.getElementById('folders').innerHTML = fl.length
       ? fl.map(p => {
           const esc = p.replace(/'/g, "\\'");
-          return `<span class="pill">📁 ${escapeHtml(p)} <button class="btn-sm" onclick="removeFolder('${esc}')">✕</button></span>`;
+          return `<span class="pill">${escapeHtml(p)} <button class="btn-sm btn-ghost" onclick="removeFolder('${esc}')">✕</button></span>`;
         }).join('')
-      : 'No folders granted yet.';
+      : 'No folders granted yet. Click "+ Choose Folder..." above.';
 
-    // 4-Zone Storage Cards
     document.getElementById('gcCards').innerHTML = `
-      <div class="stat-box"><div class="meta">Zone 1: Code &amp; Data</div><div class="stat-val" style="color:var(--emerald)">Protected</div></div>
-      <div class="stat-box"><div class="meta">Zone 3: Ephemeral Sandboxes</div><div class="stat-val">${gc.sandboxes_count} (${fmtBytes(gc.sandboxes_bytes)})</div></div>
-      <div class="stat-box"><div class="meta">Zone 3: Failure Traces</div><div class="stat-val">${gc.traces_count} (${fmtBytes(gc.traces_bytes)})</div></div>
-      <div class="stat-box"><div class="meta">Zone 4: Model Cache</div><div class="stat-val">${gc.models_count} (${fmtBytes(gc.models_bytes)})</div></div>
+      <div class="stat-box"><div class="meta">Zone 1 · Code &amp; Data</div><div class="stat-val" style="color:var(--emerald)">Protected</div></div>
+      <div class="stat-box"><div class="meta">Zone 3 · Sandboxes</div><div class="stat-val">${gc.sandboxes_count} (${fmtBytes(gc.sandboxes_bytes)})</div></div>
+      <div class="stat-box"><div class="meta">Zone 3 · Failure Traces</div><div class="stat-val">${gc.traces_count} (${fmtBytes(gc.traces_bytes)})</div></div>
+      <div class="stat-box"><div class="meta">Zone 4 · Model Cache</div><div class="stat-val">${gc.models_count} (${fmtBytes(gc.models_bytes)})</div></div>
     `;
 
-    // Traces
     const tr = tracesData.traces || [];
     document.getElementById('traces').innerHTML = tr.length
       ? tr.map(t => `<details style="margin-bottom:8px;"><summary class="meta" style="cursor:pointer;">${escapeHtml(t.name)}</summary><pre class="code-box" style="margin-top:6px;">${escapeHtml(t.preview)}</pre></details>`).join('')
@@ -322,13 +379,12 @@ async function refresh() {
   } catch (e) { console.error(e); }
 }
 
-// Workspace Inspector
 async function loadWorkspaceInspector() {
   const ws = document.getElementById('chatWorkspace').value;
   const treeEl = document.getElementById('fileTree');
   document.getElementById('filePreviewWrap').style.display = 'none';
   if (!ws) {
-    treeEl.textContent = 'Select or grant a Zone 1 folder to browse files.';
+    treeEl.innerHTML = `<div class="empty-ins"><p class="meta">No folder selected yet.</p><button class="btn-sm btn-primary" onclick="pickNativeFolder(true)">+ Choose Folder</button></div>`;
     return;
   }
   treeEl.textContent = 'Loading files...';
@@ -358,7 +414,8 @@ function attachCurrentFile() {
   attachedContext = currentPreviewFile;
   const bar = document.getElementById('attachedContextBar');
   bar.style.display = 'flex';
-  bar.innerHTML = `<span>📎 Attached: <b>${escapeHtml(attachedContext.path)}</b></span> <button class="btn-sm" onclick="clearAttachment()">Remove</button>`;
+  bar.innerHTML = `<span>Attached: <b>${escapeHtml(attachedContext.path)}</b></span> <button class="btn-sm btn-ghost" onclick="clearAttachment()">Remove</button>`;
+  toast('Attached ' + attachedContext.path);
 }
 
 function clearAttachment() {
@@ -369,7 +426,7 @@ function clearAttachment() {
 async function refreshInspectorDiff() {
   const ws = document.getElementById('chatWorkspace').value;
   const box = document.getElementById('inspectorDiffOut');
-  if (!ws) { box.textContent = 'Select a granted workspace first.'; return; }
+  if (!ws) { box.textContent = 'Select a folder first.'; return; }
   box.textContent = 'Loading git diff...';
   const r = await fetch('/api/worktree/diff', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -379,7 +436,6 @@ async function refreshInspectorDiff() {
   box.textContent = (d.status || '(clean working tree)') + '\n\n' + (d.diff || '');
 }
 
-// Chat
 function usePrompt(text) {
   document.getElementById('chatInput').value = text;
   document.getElementById('chatInput').focus();
@@ -390,6 +446,7 @@ async function shutdownDaemon() {
   await fetch('/api/shutdown', { method: 'POST' });
   document.getElementById('clusterHeadline').textContent = 'Stopped';
   document.getElementById('clusterDot').style.background = '#ef4444';
+  toast('locAIl daemon stopped.');
 }
 
 async function applyProposedEdit(ws, rel, contentB64) {
@@ -399,10 +456,10 @@ async function applyProposedEdit(ws, rel, contentB64) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ workspace: ws, relative_path: rel, content })
   });
-  if (!r.ok) return alert('Apply failed: ' + await r.text());
+  if (!r.ok) return toast('Apply failed: ' + await r.text(), 'err');
   await loadWorkspaceInspector();
   await refreshInspectorDiff();
-  alert('Applied verified edit to ' + rel);
+  toast('Applied verified edit to ' + rel);
 }
 
 async function sendMessage() {
@@ -416,21 +473,19 @@ async function sendMessage() {
   if (!raw) return;
   input.value = '';
   const model = document.getElementById('chatModel').value;
-  const chatMode = document.getElementById('chatMode').value;
   const activeWorkspace = document.getElementById('chatWorkspace').value || null;
 
-  // Autonomous Agent Loop (Zone 3 Sandbox + Tool Trace + Visual Artifacts + Proposed Edits)
   if (chatMode === 'agent') {
     if (!activeWorkspace) {
-      alert('Select a granted Zone 1 workspace in the top bar before running Autonomous Agent mode.');
+      toast('Choose a project folder first before running Autonomous Agent.', 'err');
       return;
     }
     const log = document.getElementById('chatLog');
     if (chatHistory.length === 0) log.innerHTML = '';
-    log.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="msg-head"><span>You (Autonomous Goal)</span><span>${model}</span></div>${escapeHtml(raw)}</div>`);
+    log.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="msg-head"><span>You · Autonomous Goal</span><span>${model}</span></div>${escapeHtml(raw)}</div>`);
     const agentEl = document.createElement('div');
     agentEl.className = 'msg assistant';
-    agentEl.innerHTML = `<div class="msg-head"><span>🤖 Autonomous Agent (Zone 3 Sandbox)</span><span>Running tool loop...</span></div><div class="msg-body">Cloning workspace via APFS/reflink and executing autonomous steps...</div>`;
+    agentEl.innerHTML = `<div class="msg-head"><span>Autonomous Agent (Zone 3 Sandbox)</span><span>Running tool loop...</span></div><div class="msg-body">Cloning workspace via APFS/reflink and executing autonomous steps...</div>`;
     log.appendChild(agentEl);
     log.scrollTop = log.scrollHeight;
 
@@ -449,20 +504,20 @@ async function sendMessage() {
         `<details style="margin:6px 0;"><summary class="meta" style="cursor:pointer;"><b>Step ${s.step}:</b> <code>${escapeHtml(s.tool)}</code> ${escapeHtml(JSON.stringify(s.args))}</summary><pre class="code-box" style="margin-top:4px;">${escapeHtml(s.output_preview)}</pre></details>`
       ).join('');
       const artifactsHtml = (res.artifacts || []).length
-        ? `<div style="margin-top:10px;"><div class="meta" style="margin-bottom:6px;"><b>Captured Visual Artifacts (Screenshots / Plots):</b></div><div style="display:flex;gap:10px;flex-wrap:wrap;">` +
+        ? `<div style="margin-top:10px;"><div class="meta" style="margin-bottom:6px;"><b>Captured Visual Artifacts:</b></div><div style="display:flex;gap:10px;flex-wrap:wrap;">` +
           res.artifacts.map(a => `<a href="${a.url}" target="_blank"><img src="${a.url}" alt="${escapeHtml(a.filename)}" style="max-width:260px;max-height:180px;border-radius:8px;border:1px solid var(--border);" /></a>`).join('') +
           `</div></div>`
         : '';
       const editsHtml = (res.proposed_edits || []).length
-        ? `<div style="margin-top:10px;"><div class="meta" style="margin-bottom:6px;"><b>Proposed Edits (Sandbox Verified — Zone 1 untouched until you click Apply):</b></div>` +
+        ? `<div style="margin-top:10px;"><div class="meta" style="margin-bottom:6px;"><b>Proposed Edits (Sandbox Verified):</b></div>` +
           res.proposed_edits.map(e => {
             const b64 = btoa(unescape(encodeURIComponent(e.content)));
             const escWs = activeWorkspace.replace(/'/g, "\\'");
             const escRel = e.relative_path.replace(/'/g, "\\'");
-            return `<div class="row" style="padding:6px 8px;background:#0a0e14;border:1px solid var(--border);border-radius:7px;margin-bottom:6px;"><code>${escapeHtml(e.relative_path)}</code><button class="btn-sm btn-primary" onclick="applyProposedEdit('${escWs}','${escRel}','${b64}')">Apply to Zone 1</button></div>`;
+            return `<div class="row" style="padding:6px 8px;background:#080b10;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;"><code>${escapeHtml(e.relative_path)}</code><button class="btn-sm btn-primary" onclick="applyProposedEdit('${escWs}','${escRel}','${b64}')">Apply to Zone 1</button></div>`;
           }).join('') + `</div>`
         : '';
-      agentEl.querySelector('.msg-head').innerHTML = `<span>🤖 Autonomous Agent · Node: ${escapeHtml(res.routed_node)}</span><span>${(res.steps || []).length} steps · Sandbox cleaned: ${res.sandbox_cleaned_up}</span>`;
+      agentEl.querySelector('.msg-head').innerHTML = `<span>Autonomous Agent · ${escapeHtml(res.routed_node)}</span><span>${(res.steps || []).length} steps · Cleaned: ${res.sandbox_cleaned_up}</span>`;
       agentEl.querySelector('.msg-body').innerHTML = `${renderMarkdown(res.summary)}${stepsHtml}${artifactsHtml}${editsHtml}`;
       chatHistory.push({ role: 'user', content: raw }, { role: 'assistant', content: res.summary });
     } catch (e) {
@@ -494,7 +549,6 @@ async function sendMessage() {
   const t0 = performance.now();
 
   try {
-    const activeWorkspace = document.getElementById('chatWorkspace').value || null;
     const resp = await fetch('/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -554,7 +608,6 @@ function clearChat() {
   document.getElementById('chatLog').innerHTML = '';
 }
 
-// Models & Pool
 function quickHf(q) { document.getElementById('hfQuery').value = q; searchHf(); }
 
 async function searchHf() {
@@ -566,7 +619,7 @@ async function searchHf() {
   const results = (await r.json()).results || [];
   if (!results.length) { box.textContent = 'No GGUF models found.'; return; }
   box.innerHTML = results.map(m => `
-    <div style="margin-bottom:10px;padding:11px;background:#0a0e14;border:1px solid var(--border);border-radius:9px;">
+    <div style="margin-bottom:10px;padding:11px;background:#080b10;border:1px solid var(--border);border-radius:10px;">
       <div class="row" style="margin-bottom:6px;">
         <strong style="font-size:13px">${m.repo_id}</strong>
         <span class="meta">↓ ${m.downloads.toLocaleString()}</span>
@@ -582,6 +635,7 @@ async function searchHf() {
 }
 
 async function downloadHf(repo_id, filename) {
+  toast('Downloading ' + filename + ' into Zone 4...');
   await fetch('/api/hf/download', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ repo_id, filename })
@@ -590,37 +644,40 @@ async function downloadHf(repo_id, filename) {
 }
 
 async function launchModel(filename, pooled) {
+  toast(pooled ? 'Starting GPU Pool across idle nodes...' : 'Starting local llama-server...');
   const url = pooled ? '/api/pool/start' : '/api/llm/start';
   const r = await fetch(url, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model_path: filename })
   });
-  if (!r.ok) alert(await r.text());
+  if (!r.ok) toast('Launch failed: ' + await r.text(), 'err');
+  else toast(pooled ? 'GPU Pool started!' : 'Local LLM started!');
   await refresh();
 }
 
 async function startLocalFromInput() {
   const model_path = document.getElementById('modelPath').value.trim();
-  if (!model_path) return alert('Enter a local .gguf path');
+  if (!model_path) return toast('Enter a local .gguf path.', 'err');
   await launchModel(model_path, false);
 }
 async function poolFromInput() {
   const model_path = document.getElementById('modelPath').value.trim();
-  if (!model_path) return alert('Enter a local .gguf path');
+  if (!model_path) return toast('Enter a local .gguf path.', 'err');
   await launchModel(model_path, true);
 }
-async function stopLlm() { await fetch('/api/llm/stop', { method: 'POST' }); await refresh(); }
-async function stopPool() { await fetch('/api/pool/stop', { method: 'POST' }); await refresh(); }
+async function stopLlm() { await fetch('/api/llm/stop', { method: 'POST' }); toast('Stopped local LLM.'); await refresh(); }
+async function stopPool() { await fetch('/api/pool/stop', { method: 'POST' }); toast('Stopped LAN GPU pool.'); await refresh(); }
 async function pullModel(peer, blake3, filename) {
+  toast('Pulling ' + filename + ' over LAN...');
   const r = await fetch('/api/sync/pull-model', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ peer, blake3, filename })
   });
-  if (!r.ok) alert(await r.text());
+  if (!r.ok) toast('LAN pull failed: ' + await r.text(), 'err');
+  else toast('Verified & pulled ' + filename);
   await refresh();
 }
 
-// Sandboxes, Folders & GC
 async function addFolder() {
   const path = document.getElementById('folderInput').value.trim();
   if (!path) return;
@@ -628,8 +685,9 @@ async function addFolder() {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path })
   });
-  if (!r.ok) alert(await r.text());
+  if (!r.ok) return toast(await r.text(), 'err');
   document.getElementById('folderInput').value = '';
+  toast('Granted folder: ' + path);
   await refresh();
 }
 async function removeFolder(path) {
@@ -637,13 +695,14 @@ async function removeFolder(path) {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path })
   });
+  toast('Removed folder access');
   await refresh();
 }
 async function runEphemeralJob() {
   const mode = document.getElementById('runMode').value;
   const cmdStr = document.getElementById('runCmd').value.trim();
   if (!cmdStr) return;
-  const ws = document.getElementById('runWorkspace').value.trim() || null;
+  const ws = document.getElementById('runWorkspace').value || null;
   const out = document.getElementById('runOut');
   const metaRow = document.getElementById('runMetaRow');
   out.textContent = 'Running in ephemeral Zone 3 sandbox...';
@@ -671,6 +730,7 @@ async function sweepGc() {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sweep_models: false })
   });
+  toast('Swept Zone 3 caches cleanly.');
   await refresh();
 }
 
