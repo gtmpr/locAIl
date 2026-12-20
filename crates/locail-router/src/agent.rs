@@ -1,3 +1,4 @@
+use crate::learning::{strip_think_blocks, LearningStore};
 use locail_core::{MeshConfig, StorageZones};
 use locail_sandbox::EphemeralSandbox;
 use locail_telemetry::PeerRegistry;
@@ -18,6 +19,8 @@ pub struct AgentRunRequest {
     pub model: String,
     #[serde(default = "default_max_steps")]
     pub max_steps: usize,
+    #[serde(default)]
+    pub auto_escalate_frontier: bool,
 }
 
 fn default_agent_model() -> String {
@@ -39,6 +42,7 @@ pub struct AgentStepTrace {
 pub struct ProposedEdit {
     pub relative_path: String,
     pub content: String,
+    pub diff_preview: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,6 +61,7 @@ pub struct AgentRunResult {
     pub proposed_edits: Vec<ProposedEdit>,
     pub artifacts: Vec<VisualArtifact>,
     pub sandbox_cleaned_up: bool,
+    pub escalated_to: Option<String>,
 }
 
 /// Runs a multi-step autonomous tool-calling agent loop inside an isolated Zone 3 sandbox.
@@ -66,14 +71,52 @@ pub async fn run_autonomous_agent(
     config: &MeshConfig,
     registry: &PeerRegistry,
     zones: &StorageZones,
+    learning: &LearningStore,
     http: &reqwest::Client,
     req: &AgentRunRequest,
 ) -> Result<AgentRunResult> {
+    let local_node = registry.local.read().await.clone();
+    let requested_cli = local_node
+        .detected_agents
+        .iter()
+        .find(|a| a.id == req.model && a.runnable_via_chat)
+        .cloned();
+    let fallback_cli = local_node
+        .detected_agents
+        .iter()
+        .find(|a| a.runnable_via_chat && (a.id == "claude" || a.id == "agy"))
+        .or_else(|| {
+            local_node
+                .detected_agents
+                .iter()
+                .find(|a| a.runnable_via_chat)
+        })
+        .cloned();
+
+    if let Some(cli) = requested_cli {
+        return run_frontier_cli_agent(zones, &cli.id, &cli.binary_or_path, req, None).await;
+    }
+
     let target_node = registry
         .best_idle_llm_node(Some(&req.model))
         .await
-        .or(registry.best_idle_llm_node(None).await)
-        .context("No IDLE local LLM node is reachable. Start a local model in Model Hub first.")?;
+        .or(registry.best_idle_llm_node(None).await);
+
+    let Some(target_node) = target_node else {
+        if req.auto_escalate_frontier {
+            if let Some(cli) = fallback_cli {
+                return run_frontier_cli_agent(
+                    zones,
+                    &cli.id,
+                    &cli.binary_or_path,
+                    req,
+                    Some(cli.id.clone()),
+                )
+                .await;
+            }
+        }
+        anyhow::bail!("No IDLE local LLM node is reachable. Start a local model in Model Hub first.");
+    };
 
     let llm_base = target_node
         .llm_endpoint
@@ -89,16 +132,21 @@ pub async fn run_autonomous_agent(
     // Snapshot existing images so we only harvest NEWLY created plots/screenshots
     let pre_existing_images = collect_image_paths(&sandbox.root);
 
-    let system_prompt = r#"You are locAIl Autonomous Agent running inside an isolated Zone 3 sandbox clone of the user's project.
-You must solve the user's goal step-by-step using tools.
-Respond with ONLY a single JSON object (no markdown fences) matching one of these tool calls:
+    let mut system_prompt = r#"You are locAIl Autonomous Agent running inside an isolated Zone 3 sandbox clone of the user's project.
+You must solve the user's goal step-by-step using ONE tool call per turn.
+Respond with ONLY ONE JSON object (no markdown fences, no <think> prose, and NEVER multiple JSON objects in one message) matching one of these tool calls:
 1. {"tool":"list_files","args":{}}
 2. {"tool":"read_file","args":{"path":"relative/path"}}
 3. {"tool":"write_file","args":{"path":"relative/path","content":"full file text"}}
 4. {"tool":"run_command","args":{"cmd":"shell command to run tests, python scripts, or playwright"}}
 5. {"tool":"finish","args":{"summary":"concise summary of what was done and verified"}}
 
-Always verify edits with run_command when appropriate before calling finish."#;
+Always verify edits with run_command when appropriate before calling finish."#.to_string();
+
+    if let Some((distilled, _, _)) = learning.build_distilled_system_prompt(&req.goal) {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&distilled);
+    }
 
     let mut messages = vec![
         json!({ "role": "system", "content": system_prompt }),
@@ -115,6 +163,7 @@ Always verify edits with run_command when appropriate before calling finish."#;
             "model": resolved_model,
             "messages": messages,
             "temperature": 0.1,
+            "max_tokens": 2048,
             "stream": false
         });
         let resp = http
@@ -128,6 +177,11 @@ Always verify edits with run_command when appropriate before calling finish."#;
         let reply = body
             .pointer("/choices/0/message/content")
             .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                body.pointer("/choices/0/message/reasoning_content")
+                    .and_then(|v| v.as_str())
+            })
             .unwrap_or("")
             .trim()
             .to_string();
@@ -180,9 +234,13 @@ Always verify edits with run_command when appropriate before calling finish."#;
     for rel in modified_paths {
         let p = sandbox.root.join(&rel);
         if let Ok(content) = tokio::fs::read_to_string(&p).await {
+            let orig_path = req.workspace.join(&rel);
+            let orig = tokio::fs::read_to_string(&orig_path).await.unwrap_or_default();
+            let diff_preview = build_compact_diff(&rel, &orig, &content);
             proposed_edits.push(ProposedEdit {
                 relative_path: rel,
                 content,
+                diff_preview,
             });
         }
     }
@@ -190,6 +248,25 @@ Always verify edits with run_command when appropriate before calling finish."#;
     // Harvest any newly generated visual artifacts (Playwright screenshots, matplotlib plots)
     let artifacts = harvest_visual_artifacts(zones, &run_id, &sandbox.root, &pre_existing_images);
     let cleaned_up = sandbox.cleanup_now();
+
+    // If local GPU model made zero edits and caller enabled frontier auto-escalation,
+    // retry cleanly inside a fresh Zone 3 sandbox using the best local frontier CLI.
+    if proposed_edits.is_empty() && artifacts.is_empty() && req.auto_escalate_frontier {
+        if let Some(cli) = fallback_cli {
+            info!(
+                "Local agent {} produced 0 edits on {}; auto-escalating to frontier CLI '{}'",
+                run_id, target_node.name, cli.id
+            );
+            return run_frontier_cli_agent(
+                zones,
+                &cli.id,
+                &cli.binary_or_path,
+                req,
+                Some(cli.id.clone()),
+            )
+            .await;
+        }
+    }
 
     info!(
         "Autonomous agent {} finished on {} (steps={}, edits={}, artifacts={}, cleaned={})",
@@ -209,7 +286,118 @@ Always verify edits with run_command when appropriate before calling finish."#;
         proposed_edits,
         artifacts,
         sandbox_cleaned_up: cleaned_up,
+        escalated_to: None,
     })
+}
+
+async fn run_frontier_cli_agent(
+    zones: &StorageZones,
+    cli_id: &str,
+    cli_bin: &str,
+    req: &AgentRunRequest,
+    escalated_to: Option<String>,
+) -> Result<AgentRunResult> {
+    let mut sandbox = EphemeralSandbox::create(zones, Some(&req.workspace), true)?;
+    let run_id = sandbox.run_id.clone();
+    let pre_existing_images = collect_image_paths(&sandbox.root);
+
+    let prompt = format!(
+        "You are running inside an isolated Zone 3 sandbox clone of the project at {}. \
+         Complete the following goal, edit files directly in this directory, and run tests to verify:\n\nGoal: {}",
+        sandbox.root.display(),
+        req.goal
+    );
+
+    let out = Command::new(cli_bin)
+        .args(["-p", &prompt, "--output-format", "json"])
+        .current_dir(&sandbox.root)
+        .output()
+        .await
+        .with_context(|| format!("failed spawning frontier CLI '{}'", cli_bin))?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let parsed: Value = serde_json::from_str(&stdout).unwrap_or_else(|_| json!({ "raw": stdout }));
+    let summary = parsed
+        .get("result")
+        .or_else(|| parsed.get("response"))
+        .or_else(|| parsed.get("raw"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Completed in Zone 3 sandbox.")
+        .to_string();
+
+    let proposed_edits = collect_sandbox_modified_edits(&req.workspace, &sandbox.root);
+    let artifacts = harvest_visual_artifacts(zones, &run_id, &sandbox.root, &pre_existing_images);
+    let cleaned_up = sandbox.cleanup_now();
+
+    let step = AgentStepTrace {
+        step: 1,
+        tool: format!("frontier_cli:{}", cli_id),
+        args: json!({ "exit_code": out.status.code().unwrap_or(-1) }),
+        output_preview: if summary.trim().is_empty() {
+            stderr.chars().take(1200).collect()
+        } else {
+            summary.chars().take(1200).collect()
+        },
+    };
+
+    Ok(AgentRunResult {
+        run_id,
+        routed_node: cli_id.to_string(),
+        summary,
+        steps: vec![step],
+        proposed_edits,
+        artifacts,
+        sandbox_cleaned_up: cleaned_up,
+        escalated_to,
+    })
+}
+
+/// Scans `sandbox_root` vs `workspace` to detect modified or newly created text files.
+pub fn collect_sandbox_modified_edits(workspace: &Path, sandbox_root: &Path) -> Vec<ProposedEdit> {
+    let mut edits = Vec::new();
+    for entry in WalkDir::new(sandbox_root).max_depth(6).into_iter().flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(rel) = p.strip_prefix(sandbox_root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.starts_with(".locail-tmp")
+            || rel_str.starts_with(".git/")
+            || rel_str.starts_with("target/")
+            || rel_str.starts_with("node_modules/")
+            || rel_str.starts_with(".venv/")
+            || is_image_ext(p)
+        {
+            continue;
+        }
+        let Ok(new_content) = std::fs::read_to_string(p) else {
+            continue;
+        };
+        let orig_path = workspace.join(&rel_str);
+        let orig_content = std::fs::read_to_string(&orig_path).ok();
+        let changed = match orig_content.as_deref() {
+            Some(old) => old != new_content,
+            None => true,
+        };
+        if changed {
+            let diff_preview = build_compact_diff(
+                &rel_str,
+                orig_content.as_deref().unwrap_or(""),
+                &new_content,
+            );
+            edits.push(ProposedEdit {
+                relative_path: rel_str,
+                content: new_content,
+                diff_preview,
+            });
+        }
+    }
+    edits.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    edits
 }
 
 async fn execute_sandbox_tool(
@@ -300,20 +488,46 @@ async fn execute_sandbox_tool(
 }
 
 pub fn parse_tool_json(raw: &str) -> Option<(String, Value)> {
-    let trimmed = raw.trim();
-    let candidate = if let Some(start) = trimmed.find('{') {
-        if let Some(end) = trimmed.rfind('}') {
-            &trimmed[start..=end]
-        } else {
-            trimmed
+    let cleaned = strip_think_blocks(raw);
+    let trimmed = cleaned.trim();
+    let start = trimmed.find('{')?;
+    let slice = &trimmed[start..];
+    let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<Value>();
+    while let Some(Ok(v)) = stream.next() {
+        if let Some(tool) = v.get("tool").and_then(|t| t.as_str()) {
+            let args = v.get("args").cloned().unwrap_or_else(|| json!({}));
+            return Some((tool.to_string(), args));
         }
-    } else {
-        trimmed
-    };
-    let v: Value = serde_json::from_str(candidate).ok()?;
-    let tool = v.get("tool")?.as_str()?.to_string();
-    let args = v.get("args").cloned().unwrap_or_else(|| json!({}));
-    Some((tool, args))
+    }
+    None
+}
+
+fn build_compact_diff(rel: &str, old: &str, new: &str) -> String {
+    if old.is_empty() {
+        let lines: Vec<String> = new.lines().take(60).map(|l| format!("+ {}", l)).collect();
+        return format!("--- /dev/null\n+++ {}\n{}", rel, lines.join("\n"));
+    }
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut out = vec![format!("--- a/{}", rel), format!("+++ b/{}", rel)];
+    let max_len = old_lines.len().max(new_lines.len());
+    for i in 0..max_len {
+        let o = old_lines.get(i).copied();
+        let n = new_lines.get(i).copied();
+        if o != n {
+            if let Some(ol) = o {
+                out.push(format!("-{}", ol));
+            }
+            if let Some(nl) = n {
+                out.push(format!("+{}", nl));
+            }
+        }
+        if out.len() >= 80 {
+            out.push("... (truncated)".to_string());
+            break;
+        }
+    }
+    out.join("\n")
 }
 
 fn is_image_ext(path: &Path) -> bool {
@@ -381,5 +595,40 @@ mod tests {
         let (tool, args) = parse_tool_json(fenced).unwrap();
         assert_eq!(tool, "read_file");
         assert_eq!(args.get("path").unwrap().as_str().unwrap(), "Cargo.toml");
+    }
+
+    #[test]
+    fn parses_tool_json_with_think_tags() {
+        let raw = "<think>Let me inspect the workspace first {not json}</think>\n{\"tool\":\"list_files\",\"args\":{}}";
+        let (tool, _) = parse_tool_json(raw).unwrap();
+        assert_eq!(tool, "list_files");
+    }
+
+    #[test]
+    fn parses_first_tool_json_when_model_emits_multiple() {
+        let raw = "{\"tool\":\"list_files\",\"args\":{}}\n{\"tool\":\"read_file\",\"args\":{\"path\":\"a.py\"}}";
+        let (tool, _) = parse_tool_json(raw).unwrap();
+        assert_eq!(tool, "list_files");
+    }
+
+    #[test]
+    fn collect_sandbox_modified_edits_detects_changes_and_new_files() {
+        let base = std::env::temp_dir().join(format!("locail-diff-{}", uuid::Uuid::new_v4()));
+        let ws = base.join("ws");
+        let sb = base.join("sb");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&sb).unwrap();
+        std::fs::write(ws.join("a.py"), "x = 1\n").unwrap();
+        std::fs::write(sb.join("a.py"), "x = 2\n").unwrap();
+        std::fs::write(sb.join("b.py"), "y = 3\n").unwrap();
+
+        let edits = collect_sandbox_modified_edits(&ws, &sb);
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].relative_path, "a.py");
+        assert!(edits[0].diff_preview.contains("-x = 1"));
+        assert!(edits[0].diff_preview.contains("+x = 2"));
+        assert_eq!(edits[1].relative_path, "b.py");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

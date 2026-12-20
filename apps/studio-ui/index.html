@@ -16,7 +16,7 @@
         </div>
         <div>
           <div class="brand-name">locAIl Studio</div>
-          <div class="brand-sub" id="appVersion">v0.9.2 · MIT</div>
+          <div class="brand-sub" id="appVersion">v0.11.0 · MIT</div>
         </div>
       </div>
 
@@ -181,6 +181,18 @@
 
         <div id="engineBanner" class="banner" style="display:none;"></div>
 
+        <div id="activePoolPanel" class="panel" style="margin-bottom:14px;">
+          <div class="row" style="margin-bottom:6px;">
+            <div class="panel-title" style="margin:0;">Active Engine &amp; Pool Status</div>
+            <span id="llmPoolBadge" class="badge OFFLINE">Stopped</span>
+          </div>
+          <div id="activePoolMeta" class="meta">No local LLM running. Download or launch a model below.</div>
+          <details id="llmLogDetails" style="margin-top:8px;display:none;">
+            <summary class="meta" style="cursor:pointer;">Live <code>llama-server</code> log tail</summary>
+            <pre id="llmLogTail" class="code-box" style="margin-top:6px;max-height:180px;"></pre>
+          </details>
+        </div>
+
         <div class="two-col">
           <div class="panel">
             <div class="panel-title">Discover GGUF Models (Hugging Face)</div>
@@ -224,6 +236,8 @@
             <p class="meta">Symmetric peer-to-peer GPU discovery. Busy or gaming GPUs are automatically skipped and VRAM is auto-evicted.</p>
           </div>
           <div class="row" style="margin:0;">
+            <input id="manualPeerUrl" placeholder="http://100.68.17.88:7777 (Tailscale / LAN)" style="width:260px;" onkeydown="if(event.key==='Enter')addManualPeer()" />
+            <button class="btn-primary btn-sm" onclick="addManualPeer()">+ Add Peer</button>
             <button class="btn-ghost" onclick="refresh()">Refresh</button>
             <button class="btn-danger" onclick="stopPool()">Evict / Stop Pool</button>
           </div>

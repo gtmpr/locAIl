@@ -94,6 +94,28 @@ pub struct PoolStartRequest {
     pub model_path: String,
     #[serde(default = "default_pool_ctx")]
     pub ctx_size: u32,
+    #[serde(default)]
+    pub lora_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PeerEndpointRequest {
+    pub endpoint: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PeerLaunchRequest {
+    pub peer_endpoint: String,
+    pub model_path: String,
+    #[serde(default = "default_pool_ctx")]
+    pub ctx_size: u32,
+    #[serde(default)]
+    pub lora_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PeerEngineInstallRequest {
+    pub peer_endpoint: String,
 }
 
 fn default_pool_ctx() -> u32 {
@@ -219,6 +241,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/engine/install", post(post_engine_install))
         .route("/api/status", get(local_status))
         .route("/api/peers", get(all_peers))
+        .route("/api/peers/add", post(post_add_peer))
+        .route("/api/peers/remove", post(post_remove_peer))
+        .route("/api/peers/launch", post(post_peer_launch))
+        .route("/api/peers/engine-install", post(post_peer_engine_install))
         .route("/api/agents", get(get_detected_agents))
         .route("/api/gc", get(get_gc_audit))
         .route("/api/gc/sweep", post(post_gc_sweep))
@@ -281,7 +307,7 @@ async fn serve_js() -> impl IntoResponse {
 
 async fn get_engine_status(State(state): State<AppState>) -> Json<Value> {
     let llama_resolved = state.engine.resolve_binary(&state.config.llm.llama_server_bin);
-    let rpc_resolved = state.engine.resolve_binary(&state.config.llm.rpc_server_bin);
+    let rpc_resolved = state.engine.resolve_rpc_binary(&state.config.llm.rpc_server_bin);
     let install_state = state.engine.install_state().await;
     let exe_path = std::env::current_exe()
         .map(|p| p.display().to_string())
@@ -483,9 +509,16 @@ async fn post_agent_run(
             ));
         }
     }
-    let res = run_autonomous_agent(&state.config, &state.registry, &state.zones, &state.http, &req)
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let res = run_autonomous_agent(
+        &state.config,
+        &state.registry,
+        &state.zones,
+        &state.learning,
+        &state.http,
+        &req,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
 
@@ -706,6 +739,109 @@ async fn all_peers(State(state): State<AppState>) -> Json<Vec<NodeInfo>> {
     Json(state.registry.all_nodes_ranked().await)
 }
 
+async fn post_add_peer(
+    State(state): State<AppState>,
+    Json(req): Json<PeerEndpointRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let ep = req.endpoint.trim().trim_end_matches('/').to_string();
+    if !ep.starts_with("http://") && !ep.starts_with("https://") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Peer endpoint must start with http:// or https://".into(),
+        ));
+    }
+    state.registry.add_peer_endpoint(ep.clone()).await;
+    persist_peer_endpoints(&state.zones.cache_root, &state.registry).await;
+    Ok(Json(json!({ "ok": true, "endpoint": ep })))
+}
+
+async fn post_remove_peer(
+    State(state): State<AppState>,
+    Json(req): Json<PeerEndpointRequest>,
+) -> Json<Value> {
+    let ep = req.endpoint.trim().trim_end_matches('/').to_string();
+    state.registry.remove_peer_endpoint(ep.clone()).await;
+    persist_peer_endpoints(&state.zones.cache_root, &state.registry).await;
+    Json(json!({ "ok": true, "endpoint": ep }))
+}
+
+async fn post_peer_launch(
+    State(state): State<AppState>,
+    Json(req): Json<PeerLaunchRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let url = format!(
+        "{}/api/llm/start",
+        req.peer_endpoint.trim().trim_end_matches('/')
+    );
+    let body = json!({
+        "model_path": req.model_path,
+        "ctx_size": req.ctx_size,
+        "lora_path": req.lora_path
+    });
+    let resp = state
+        .http
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed reaching {}: {}", url, e)))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err((StatusCode::BAD_GATEWAY, text));
+    }
+    let val: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+    Ok(Json(val))
+}
+
+async fn post_peer_engine_install(
+    State(state): State<AppState>,
+    Json(req): Json<PeerEndpointRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let url = format!(
+        "{}/api/engine/install",
+        req.endpoint.trim().trim_end_matches('/')
+    );
+    let resp = state
+        .http
+        .post(&url)
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed reaching {}: {}", url, e)))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err((StatusCode::BAD_GATEWAY, text));
+    }
+    let val: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+    Ok(Json(val))
+}
+
+async fn persist_peer_endpoints(cache_root: &std::path::Path, registry: &PeerRegistry) {
+    let eps: Vec<String> = registry
+        .discovered_endpoints
+        .read()
+        .await
+        .iter()
+        .filter(|(k, _)| k.starts_with("manual:"))
+        .map(|(_, v)| v.clone())
+        .collect();
+    if let Ok(raw) = serde_json::to_string_pretty(&eps) {
+        let _ = std::fs::write(cache_root.join("peers.json"), raw);
+    }
+}
+
+pub async fn load_persisted_peers(cache_root: &std::path::Path, registry: &PeerRegistry) {
+    let file = cache_root.join("peers.json");
+    if let Ok(raw) = std::fs::read_to_string(file) {
+        if let Ok(saved) = serde_json::from_str::<Vec<String>>(&raw) {
+            for ep in saved {
+                registry.add_peer_endpoint(ep).await;
+            }
+        }
+    }
+}
+
 async fn get_detected_agents(State(state): State<AppState>) -> Json<Value> {
     let nodes = state.registry.all_nodes_ranked().await;
     let mut agents = Vec::new();
@@ -756,13 +892,45 @@ async fn post_gc_sweep(
 async fn post_ephemeral_exec(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<EphemeralRunRequest>,
+    Json(mut req): Json<EphemeralRunRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     verify_mesh_token(&state.config, &headers)?;
-    let res = run_ephemeral(&state.zones, &req)
+
+    let mut synced_files: usize = 0;
+    let mut temp_sync_dir: Option<PathBuf> = None;
+
+    if let (Some(peer), Some(folder_name)) = (
+        req.sync_from_peer.take().filter(|s| !s.trim().is_empty()),
+        req.sync_folder_name.take().filter(|s| !s.trim().is_empty()),
+    ) {
+        let staging_dir = state
+            .zones
+            .sandboxes_dir
+            .join(format!("sync-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+        let report = locail_sync::sync_folder_from_peers(
+            &[peer],
+            &folder_name,
+            &staging_dir,
+            &state.config.node.mesh_token,
+        )
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Remote folder sync failed: {}", e)))?;
+        synced_files = report.files_pulled;
+        req.workspace = Some(staging_dir.clone());
+        req.delete_after_use = true;
+        temp_sync_dir = Some(staging_dir);
+    }
+
+    let res = run_ephemeral(&state.zones, &req).await;
+    if let Some(dir) = temp_sync_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    let res = res.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut val = serde_json::to_value(res).unwrap_or_default();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("synced_files".into(), json!(synced_files));
+    }
+    Ok(Json(val))
 }
 
 /// Dispatches an ephemeral command/PyTorch/data job to the best IDLE GPU node on the LAN
@@ -781,12 +949,38 @@ async fn post_dispatch_exec(
                     "Dispatching remote ephemeral GPU job to idle peer '{}' ({})",
                     best.name, url
                 );
+
+                let (sync_from_peer, sync_folder_name) = if let Some(ref ws) = req.workspace {
+                    let allowed = state.allowed_folders.read().await;
+                    if allowed.iter().any(|p| p == ws) && ws.is_dir() {
+                        let folder_name = ws
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.to_string());
+                        let local_ep = state.registry.local.read().await.endpoint.clone();
+                        let reachable_self = if best.endpoint.contains("100.") {
+                            locail_telemetry::detect_tailscale_self_ipv4()
+                                .map(|ip| format!("http://{}:{}", ip, state.config.listen_port()))
+                                .unwrap_or(local_ep)
+                        } else {
+                            local_ep
+                        };
+                        (Some(reachable_self), folder_name)
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+
                 let payload = EphemeralRunRequest {
                     workspace: None,
                     command: req.command.clone(),
                     shell_command: req.shell_command.clone(),
                     delete_after_use: true,
                     timeout_secs: req.timeout_secs,
+                    sync_from_peer,
+                    sync_folder_name,
                 };
                 if let Ok(resp) = state
                     .http
@@ -816,6 +1010,8 @@ async fn post_dispatch_exec(
         shell_command: req.shell_command,
         delete_after_use: true,
         timeout_secs: req.timeout_secs,
+        sync_from_peer: None,
+        sync_folder_name: None,
     };
     let res = run_ephemeral(&state.zones, &local_req)
         .await
@@ -876,8 +1072,13 @@ async fn post_rpc_start(
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let rpc_bin = state
         .engine
-        .resolve_binary(&state.config.llm.rpc_server_bin)
-        .unwrap_or_else(|| state.config.llm.rpc_server_bin.clone());
+        .resolve_rpc_binary(&state.config.llm.rpc_server_bin)
+        .ok_or_else(|| {
+            (
+                StatusCode::PRECONDITION_FAILED,
+                "ggml-rpc-server binary not found. Click 'Auto-Install llama.cpp' in Model Hub first.".into(),
+            )
+        })?;
     let st = state
         .supervisor
         .start_rpc_worker(&rpc_bin, state.config.llm.rpc_port)
@@ -892,8 +1093,8 @@ async fn post_rpc_stop(State(state): State<AppState>) -> Json<Value> {
     Json(serde_json::to_value(st).unwrap_or_default())
 }
 
-/// One-click "Pool All Idle GPUs": starts `rpc-server` on every IDLE remote peer
-/// (skipping BUSY gaming PCs) and launches `llama-server --rpc ...` locally.
+/// One-click "Pool All Idle GPUs": starts `ggml-rpc-server` on every IDLE remote peer
+/// (skipping BUSY gaming PCs), verifies TCP reachability, and launches `llama-server --rpc ...` locally.
 async fn post_pool_start(
     State(state): State<AppState>,
     Json(req): Json<PoolStartRequest>,
@@ -902,24 +1103,61 @@ async fn post_pool_start(
     let local_id = state.registry.local_node_id.clone();
     let mut rpc_peers = Vec::new();
     let mut pooled_nodes = vec![state.config.resolved_node_name()];
+    let mut skipped_peers = Vec::new();
 
     for node in nodes {
-        if node.node_id == local_id || node.status != NodeStatus::Idle {
+        if node.node_id == local_id {
+            continue;
+        }
+        if node.status != NodeStatus::Idle {
+            skipped_peers.push(json!({
+                "node": node.name,
+                "reason": node.status_reason.unwrap_or_else(|| format!("{:?}", node.status))
+            }));
             continue;
         }
         let start_url = format!("{}/api/rpc/start", node.endpoint.trim_end_matches('/'));
-        if let Ok(resp) = state.http.post(&start_url).send().await {
-            if resp.status().is_success() {
+        match state.http.post(&start_url).send().await {
+            Ok(resp) if resp.status().is_success() => {
                 if let Ok(v) = resp.json::<Value>().await {
                     let port = v
                         .get("rpc_worker_port")
                         .and_then(|p| p.as_u64())
-                        .unwrap_or(50052);
+                        .unwrap_or(50052) as u16;
                     if let Some(host) = extract_host_from_url(&node.endpoint) {
-                        rpc_peers.push(format!("{}:{}", host, port));
-                        pooled_nodes.push(node.name);
+                        let addr = format!("{}:{}", host, port);
+                        match tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tokio::net::TcpStream::connect(&addr),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {
+                                rpc_peers.push(addr);
+                                pooled_nodes.push(node.name);
+                            }
+                            _ => {
+                                skipped_peers.push(json!({
+                                    "node": node.name,
+                                    "reason": format!("RPC port {} unreachable over TCP (check firewall)", addr)
+                                }));
+                            }
+                        }
                     }
                 }
+            }
+            Ok(resp) => {
+                let err_txt = resp.text().await.unwrap_or_default();
+                skipped_peers.push(json!({
+                    "node": node.name,
+                    "reason": err_txt
+                }));
+            }
+            Err(e) => {
+                skipped_peers.push(json!({
+                    "node": node.name,
+                    "reason": e.to_string()
+                }));
             }
         }
     }
@@ -953,6 +1191,7 @@ async fn post_pool_start(
                 ctx_size: req.ctx_size,
                 n_gpu_layers: 99,
                 rpc_peers: rpc_peers.clone(),
+                lora_path: req.lora_path,
             },
         )
         .await
@@ -962,6 +1201,7 @@ async fn post_pool_start(
         "ok": true,
         "pooled_nodes": pooled_nodes,
         "rpc_peers": rpc_peers,
+        "skipped_peers": skipped_peers,
         "supervisor": llm_status
     })))
 }
@@ -1194,6 +1434,33 @@ async fn get_models_manifest(
     Ok(Json(serde_json::to_value(manifest).unwrap_or_default()))
 }
 
+async fn stream_file_response(path: &std::path::Path) -> Result<Response, (StatusCode, String)> {
+    use tokio::io::AsyncReadExt;
+
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let total_len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+
+    let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+        let mut buf = vec![0u8; 256 * 1024];
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            Ok::<_, std::io::Error>(None)
+        } else {
+            buf.truncate(n);
+            Ok(Some((bytes::Bytes::from(buf), f)))
+        }
+    });
+
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/octet-stream")
+        .header("Content-Length", total_len.to_string())
+        .body(Body::from_stream(stream))
+        .unwrap())
+}
+
 async fn get_model_blob(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1208,14 +1475,7 @@ async fn get_model_blob(
         .find(|f| f.blake3 == hash)
         .ok_or((StatusCode::NOT_FOUND, "model blob not found".into()))?;
     let path = state.zones.models_dir.join(entry.relative_path);
-    let data = tokio::fs::read(&path)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/octet-stream")
-        .body(Body::from(data))
-        .unwrap())
+    stream_file_response(&path).await
 }
 
 async fn get_allowed_folders(State(state): State<AppState>) -> Json<Value> {
@@ -1522,14 +1782,7 @@ async fn get_folder_blob(
         .find(|f| f.blake3 == hash)
         .ok_or((StatusCode::NOT_FOUND, "folder blob not found".into()))?;
     let path = root.join(entry.relative_path);
-    let data = tokio::fs::read(&path)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/octet-stream")
-        .body(Body::from(data))
-        .unwrap())
+    stream_file_response(&path).await
 }
 
 async fn openai_models(State(state): State<AppState>) -> Json<Value> {
@@ -1636,59 +1889,198 @@ async fn openai_chat_completions(
         }
     }
 
-    let target = state
+    let mut candidates = state
         .registry
-        .best_idle_llm_node(Some(&requested_model))
-        .await
-        .or(state.registry.best_idle_llm_node(None).await);
+        .best_idle_llm_nodes_ranked(Some(&requested_model))
+        .await;
 
-    let Some(node) = target else {
+    let mut autoloaded_header = String::new();
+    if candidates.is_empty() {
+        if let Some((model_file, node_name)) =
+            try_autoload_model(&state, &requested_model, &resolved_model).await
+        {
+            autoloaded_header = format!("{} on {}", model_file, node_name);
+            candidates = state
+                .registry
+                .best_idle_llm_nodes_ranked(Some(&requested_model))
+                .await;
+        }
+    }
+
+    if candidates.is_empty() {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "No IDLE local LLM node is reachable (start llama-server on an idle node, or route to model=\"claude\" / \"agy\")".into(),
+            "No IDLE local LLM node is reachable (download a GGUF in Model Hub, or route to model=\"claude\" / \"agy\")".into(),
         ));
-    };
-
-    let llm_base = node
-        .llm_endpoint
-        .as_deref()
-        .unwrap_or("http://127.0.0.1:8080")
-        .trim_end_matches('/');
-    let url = format!("{}/v1/chat/completions", llm_base);
-    info!(
-        "Routing '{}' -> node '{}' ({})",
-        requested_model, node.name, url
-    );
-
-    let upstream = state
-        .http
-        .post(&url)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| {
-            warn!("Upstream LLM call to {} failed: {}", url, e);
-            (StatusCode::BAD_GATEWAY, e.to_string())
-        })?;
-
-    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::OK);
-    let content_type = upstream
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json")
-        .to_string();
-
-    let stream = upstream.bytes_stream();
-    let body = Body::from_stream(stream);
-    let mut builder = Response::builder()
-        .status(status)
-        .header("Content-Type", content_type)
-        .header("X-Locail-Node", node.name);
-    if !distilled_header.is_empty() {
-        builder = builder.header("X-Locail-Distilled", distilled_header);
     }
-    Ok(builder.body(body).unwrap())
+
+    let mut errors = Vec::new();
+    for node in candidates {
+        let llm_base = node
+            .llm_endpoint
+            .as_deref()
+            .unwrap_or("http://127.0.0.1:8080")
+            .trim_end_matches('/');
+        let url = format!("{}/v1/chat/completions", llm_base);
+        info!(
+            "Routing '{}' -> node '{}' ({})",
+            requested_model, node.name, url
+        );
+
+        match state.http.post(&url).json(&payload).send().await {
+            Ok(upstream) if !upstream.status().is_server_error() => {
+                let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::OK);
+                let content_type = upstream
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/json")
+                    .to_string();
+
+                let stream = upstream.bytes_stream();
+                let body = Body::from_stream(stream);
+                let mut builder = Response::builder()
+                    .status(status)
+                    .header("Content-Type", content_type)
+                    .header("X-Locail-Node", node.name);
+                if !distilled_header.is_empty() {
+                    builder = builder.header("X-Locail-Distilled", distilled_header);
+                }
+                if !autoloaded_header.is_empty() {
+                    builder = builder.header("X-Locail-AutoLoaded", autoloaded_header);
+                }
+                return Ok(builder.body(body).unwrap());
+            }
+            Ok(upstream) => {
+                let st = upstream.status();
+                warn!("Upstream LLM node '{}' ({}) returned {}, failing over...", node.name, url, st);
+                errors.push(format!("{} -> HTTP {}", node.name, st));
+            }
+            Err(e) => {
+                warn!("Upstream LLM call to '{}' ({}) failed: {}, failing over...", node.name, url, e);
+                errors.push(format!("{} -> {}", node.name, e));
+            }
+        }
+    }
+
+    Err((
+        StatusCode::BAD_GATEWAY,
+        format!("All IDLE LLM nodes failed: {}", errors.join("; ")),
+    ))
+}
+
+/// On-demand model auto-loader: if no IDLE LLM is currently running, finds the highest-ranked
+/// IDLE node with a cached `.gguf` in Zone 4, launches `llama-server`, and waits until `/health` is 200 OK.
+async fn try_autoload_model(
+    state: &AppState,
+    requested_model: &str,
+    resolved_model: &str,
+) -> Option<(String, String)> {
+    let nodes = state.registry.all_nodes_ranked().await;
+    let local_id = state.registry.local_node_id.clone();
+    let req_lc = requested_model.to_lowercase();
+    let res_lc = resolved_model.to_lowercase();
+
+    for node in nodes {
+        if node.status != NodeStatus::Idle {
+            continue;
+        }
+        let is_local = node.node_id == local_id;
+        let files = if is_local {
+            build_models_manifest(&state.zones.models_dir)
+                .map(|m| m.files)
+                .unwrap_or_default()
+        } else {
+            let url = format!("{}/api/sync/models", node.endpoint.trim_end_matches('/'));
+            match state
+                .http
+                .get(&url)
+                .header("X-Locail-Token", &state.config.node.mesh_token)
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r
+                    .json::<SyncManifest>()
+                    .await
+                    .map(|m| m.files)
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            }
+        };
+
+        let chosen = files
+            .iter()
+            .find(|f| {
+                let name = f.relative_path.to_lowercase();
+                name.contains(&res_lc) || name.contains(&req_lc)
+            })
+            .or_else(|| files.first());
+
+        let Some(model_file) = chosen else {
+            continue;
+        };
+
+        let fname = model_file.relative_path.clone();
+        info!("Auto-loading cached GGUF '{}' on IDLE node '{}'", fname, node.name);
+
+        let started = if is_local {
+            let llama_bin = state
+                .engine
+                .resolve_binary(&state.config.llm.llama_server_bin)
+                .unwrap_or_else(|| state.config.llm.llama_server_bin.clone());
+            let full_path = state.zones.models_dir.join(&fname).display().to_string();
+            state
+                .supervisor
+                .start_llm(
+                    &llama_bin,
+                    StartLlmRequest {
+                        model_path: full_path,
+                        port: 8080,
+                        ctx_size: 8192,
+                        n_gpu_layers: 99,
+                        rpc_peers: vec![],
+                        lora_path: None,
+                    },
+                )
+                .await
+                .is_ok()
+        } else {
+            let url = format!("{}/api/llm/start", node.endpoint.trim_end_matches('/'));
+            state
+                .http
+                .post(&url)
+                .json(&json!({ "model_path": fname }))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+        };
+
+        if !started {
+            continue;
+        }
+
+        let llm_base = node
+            .llm_endpoint
+            .as_deref()
+            .unwrap_or("http://127.0.0.1:8080")
+            .trim_end_matches('/');
+        let health_url = format!("{}/health", llm_base);
+        for _ in 0..50 {
+            if let Ok(r) = state.http.get(&health_url).send().await {
+                if r.status().is_success() {
+                    if is_local {
+                        state.registry.local.write().await.llm_reachable = true;
+                    } else if let Some(p) = state.registry.peers.write().await.get_mut(&node.node_id) {
+                        p.llm_reachable = true;
+                    }
+                    return Some((fname, node.name));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    None
 }
 
 fn extract_last_user_prompt(payload: &Value) -> String {
@@ -1736,7 +2128,7 @@ mod e2e_tests {
             config: Arc::new(config),
             registry,
             zones: zones.clone(),
-            supervisor: LlmSupervisor::new(),
+            supervisor: LlmSupervisor::new(zones.cache_root.clone()),
             downloads: DownloadManager::new(),
             engine: EngineManager::new(&zones.cache_root),
             learning: LearningStore::new(&zones.cache_root),

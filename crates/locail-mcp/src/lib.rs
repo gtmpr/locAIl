@@ -213,6 +213,8 @@ pub async fn run_stdio_mcp(config: MeshConfig) -> Result<()> {
                             shell_command: None,
                             delete_after_use: true,
                             timeout_secs: Some(300),
+                            sync_from_peer: None,
+                            sync_folder_name: None,
                         };
                         match run_ephemeral(&zones, &run_req).await {
                             Ok(r) => serde_json::to_string_pretty(&r).unwrap_or_default(),

@@ -125,7 +125,24 @@ pub fn build_folder_manifest(root: &Path) -> Result<SyncManifest> {
 }
 
 /// Builds a BLAKE3 manifest of Zone 4 cached model weights for LAN peer-to-peer sync.
+/// Uses `.blake3-cache.json` keyed by `(size_bytes, mtime_secs)` so repeated `/api/peers/models`
+/// polls don't re-read gigabytes of GGUF files on every 3-second UI refresh.
 pub fn build_models_manifest(models_dir: &Path) -> Result<SyncManifest> {
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct CachedHash {
+        size_bytes: u64,
+        mtime_secs: u64,
+        blake3: String,
+    }
+
+    let cache_path = models_dir.join(".blake3-cache.json");
+    let mut cache: std::collections::HashMap<String, CachedHash> =
+        std::fs::read_to_string(&cache_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+    let mut cache_dirty = false;
+
     let mut files = Vec::new();
     let mut total_bytes = 0u64;
 
@@ -139,8 +156,37 @@ pub fn build_models_manifest(models_dir: &Path) -> Result<SyncManifest> {
                 Some(n) => n.to_string(),
                 None => continue,
             };
-            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            let blake3 = hash_file_blake3(&path)?;
+            if name.starts_with('.') || name.ends_with(".part") {
+                continue;
+            }
+            let meta = entry.metadata()?;
+            let size_bytes = meta.len();
+            let mtime_secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+
+            let blake3 = match cache.get(&name) {
+                Some(c) if c.size_bytes == size_bytes && c.mtime_secs == mtime_secs => {
+                    c.blake3.clone()
+                }
+                _ => {
+                    let h = hash_file_blake3(&path)?;
+                    cache.insert(
+                        name.clone(),
+                        CachedHash {
+                            size_bytes,
+                            mtime_secs,
+                            blake3: h.clone(),
+                        },
+                    );
+                    cache_dirty = true;
+                    h
+                }
+            };
+
             total_bytes += size_bytes;
             files.push(BlobEntry {
                 relative_path: name,
@@ -149,6 +195,14 @@ pub fn build_models_manifest(models_dir: &Path) -> Result<SyncManifest> {
             });
         }
     }
+
+    if cache_dirty {
+        if let Ok(raw) = serde_json::to_string_pretty(&cache) {
+            let _ = std::fs::write(&cache_path, raw);
+        }
+    }
+
+    files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 
     Ok(SyncManifest {
         root_name: "models".to_string(),
@@ -176,7 +230,7 @@ pub async fn pull_blob_from_peer(
         expected_blake3
     );
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build()?;
     let resp = client
         .get(&url)
         .header("X-Locail-Token", mesh_token)
@@ -238,7 +292,7 @@ pub async fn sync_folder_from_peers(
     tokio::fs::create_dir_all(dest_dir).await?;
 
     // Fetch manifest from the first reachable peer
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build()?;
     let mut remote_manifest: Option<SyncManifest> = None;
     for peer in peers {
         let url = format!(
@@ -309,6 +363,24 @@ mod tests {
         let manifest = build_folder_manifest(&tmp).unwrap();
         assert_eq!(manifest.files.len(), 1);
         assert_eq!(manifest.files[0].relative_path, "src/main.rs");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn models_manifest_uses_blake3_cache_and_skips_part_files() {
+        let tmp = std::env::temp_dir().join(format!("locail-models-cache-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        std::fs::write(tmp.join("tiny.gguf"), b"hello-gguf").unwrap();
+        std::fs::write(tmp.join("incomplete.gguf.part"), b"partial").unwrap();
+
+        let m1 = build_models_manifest(&tmp).unwrap();
+        assert_eq!(m1.files.len(), 1);
+        assert_eq!(m1.files[0].relative_path, "tiny.gguf");
+        assert!(tmp.join(".blake3-cache.json").exists());
+
+        let m2 = build_models_manifest(&tmp).unwrap();
+        assert_eq!(m2.files[0].blake3, m1.files[0].blake3);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

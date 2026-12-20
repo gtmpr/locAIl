@@ -2,7 +2,7 @@ use locail_core::{DetectedAgent, GpuDevice, MeshConfig, NodeInfo, NodeStatus, MD
 use anyhow::Result;
 use chrono::Utc;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use sysinfo::System;
@@ -16,6 +16,8 @@ pub struct PeerRegistry {
     pub local: Arc<RwLock<NodeInfo>>,
     pub peers: Arc<RwLock<HashMap<String, NodeInfo>>>,
     pub discovered_endpoints: Arc<RwLock<HashMap<String, String>>>,
+    pub owned_pids: Arc<RwLock<HashSet<u32>>>,
+    pub rpc_worker_active: Arc<RwLock<bool>>,
 }
 
 impl PeerRegistry {
@@ -24,14 +26,56 @@ impl PeerRegistry {
         let initial = sample_local_node(&node_id, config, false);
         let mut endpoints = HashMap::new();
         for peer_url in &config.node.static_peers {
-            endpoints.insert(peer_url.clone(), peer_url.trim_end_matches('/').to_string());
+            let clean = peer_url.trim_end_matches('/').to_string();
+            endpoints.insert(clean.clone(), clean);
         }
         Self {
             local_node_id: node_id,
             local: Arc::new(RwLock::new(initial)),
             peers: Arc::new(RwLock::new(HashMap::new())),
             discovered_endpoints: Arc::new(RwLock::new(endpoints)),
+            owned_pids: Arc::new(RwLock::new(HashSet::new())),
+            rpc_worker_active: Arc::new(RwLock::new(false)),
         }
+    }
+
+    pub async fn register_owned_pid(&self, pid: u32) {
+        self.owned_pids.write().await.insert(pid);
+    }
+
+    pub async fn unregister_owned_pid(&self, pid: u32) {
+        self.owned_pids.write().await.remove(&pid);
+    }
+
+    pub async fn owned_pids_snapshot(&self) -> HashSet<u32> {
+        self.owned_pids.read().await.clone()
+    }
+
+    pub async fn set_rpc_worker_running(&self, active: bool) {
+        *self.rpc_worker_active.write().await = active;
+        self.local.write().await.rpc_worker_running = active;
+    }
+
+    pub async fn add_peer_endpoint(&self, endpoint: String) {
+        let clean = endpoint.trim().trim_end_matches('/').to_string();
+        if !clean.is_empty() {
+            self.discovered_endpoints
+                .write()
+                .await
+                .insert(format!("manual:{}", clean), clean);
+        }
+    }
+
+    pub async fn remove_peer_endpoint(&self, endpoint: String) {
+        let clean = endpoint.trim().trim_end_matches('/').to_string();
+        self.discovered_endpoints
+            .write()
+            .await
+            .retain(|_, v| v.trim_end_matches('/') != clean);
+        self.peers
+            .write()
+            .await
+            .retain(|_, p| p.endpoint.trim_end_matches('/') != clean);
     }
 
     /// Returns local node + all discovered peers sorted by routing score descending.
@@ -51,21 +95,35 @@ impl PeerRegistry {
         list
     }
 
+    /// Ranked list of IDLE LLM-capable nodes for failover (capability-matched first, then others).
+    pub async fn best_idle_llm_nodes_ranked(&self, capability: Option<&str>) -> Vec<NodeInfo> {
+        let ranked = self.all_nodes_ranked().await;
+        let mut matched = Vec::new();
+        let mut fallback = Vec::new();
+        for n in ranked {
+            if n.status != NodeStatus::Idle || !n.llm_reachable || n.llm_endpoint.is_none() {
+                continue;
+            }
+            let cap_ok = match capability {
+                Some(cap) => n.capabilities.is_empty() || n.capabilities.iter().any(|c| c == cap),
+                None => true,
+            };
+            if cap_ok {
+                matched.push(n);
+            } else {
+                fallback.push(n);
+            }
+        }
+        matched.extend(fallback);
+        matched
+    }
+
     /// Best IDLE node supporting a capability (or any IDLE node with reachable LLM if capability is empty).
     pub async fn best_idle_llm_node(&self, capability: Option<&str>) -> Option<NodeInfo> {
-        let ranked = self.all_nodes_ranked().await;
-        ranked.into_iter().find(|n| {
-            n.status == NodeStatus::Idle
-                && n.llm_reachable
-                && n.llm_endpoint.is_some()
-                && match capability {
-                    Some(cap) => {
-                        n.capabilities.is_empty()
-                            || n.capabilities.iter().any(|c| c == cap)
-                    }
-                    None => true,
-                }
-        })
+        self.best_idle_llm_nodes_ranked(capability)
+            .await
+            .into_iter()
+            .next()
     }
 
     /// Best IDLE node for remote GPU/Python data execution.
@@ -77,6 +135,17 @@ impl PeerRegistry {
 
 /// Samples current machine hardware, GPU/VRAM load, busy state, and available CLI adapters.
 pub fn sample_local_node(node_id: &str, config: &MeshConfig, llm_reachable: bool) -> NodeInfo {
+    sample_local_node_with_pids(node_id, config, llm_reachable, false, &HashSet::new())
+}
+
+/// Samples current machine hardware while ignoring GPU load from locAIl-owned child PIDs.
+pub fn sample_local_node_with_pids(
+    node_id: &str,
+    config: &MeshConfig,
+    llm_reachable: bool,
+    rpc_worker_running: bool,
+    owned_pids: &HashSet<u32>,
+) -> NodeInfo {
     let mut sys = System::new_all();
     sys.refresh_memory();
 
@@ -88,6 +157,7 @@ pub fn sample_local_node(node_id: &str, config: &MeshConfig, llm_reachable: bool
         free_ram_gb,
         config.telemetry.busy_gpu_util_threshold_pct,
         config.telemetry.min_free_vram_gb,
+        owned_pids,
     );
 
     let mut status = NodeStatus::Idle;
@@ -132,17 +202,72 @@ pub fn sample_local_node(node_id: &str, config: &MeshConfig, llm_reachable: bool
         cli_adapters,
         detected_agents,
         priority_weight: config.node.priority_weight,
+        rpc_worker_running,
+        rpc_port: config.llm.rpc_port,
         updated_at: Utc::now(),
     }
 }
 
-/// Spawns background telemetry polling + mDNS advertisement/discovery + peer health sync.
+/// Rewrites a remote peer's loopback `llm_endpoint` (`127.0.0.1` / `localhost` / `0.0.0.0`)
+/// to use the peer's reachable LAN or Tailscale host while preserving the LLM port.
+pub fn normalize_peer_llm_endpoint(
+    peer_api_endpoint: &str,
+    llm_endpoint: Option<&str>,
+) -> Option<String> {
+    let llm_ep = llm_endpoint?.trim();
+    if llm_ep.is_empty() {
+        return None;
+    }
+    let peer_host = extract_host(peer_api_endpoint)?;
+    let (scheme, rest) = if let Some(r) = llm_ep.strip_prefix("http://") {
+        ("http://", r)
+    } else if let Some(r) = llm_ep.strip_prefix("https://") {
+        ("https://", r)
+    } else {
+        ("http://", llm_ep)
+    };
+    let (host_port, suffix) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let (host, port_part) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if matches!(host, "127.0.0.1" | "localhost" | "0.0.0.0" | "::1") {
+        let rebuilt = match port_part {
+            Some(p) => format!("{}{}:{}{}", scheme, peer_host, p, suffix),
+            None => format!("{}{}{}", scheme, peer_host, suffix),
+        };
+        Some(rebuilt)
+    } else {
+        Some(llm_ep.to_string())
+    }
+}
+
+fn extract_host(url: &str) -> Option<String> {
+    let stripped = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .unwrap_or(url.trim());
+    let host_port = stripped.split('/').next()?;
+    let host = host_port.split(':').next()?.trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// Spawns background telemetry polling + mDNS advertisement/discovery + Tailscale discovery + peer health sync.
 pub fn spawn_background_loops(registry: PeerRegistry, config: MeshConfig) {
     // 1. Local telemetry + local LLM reachability poller
     let reg_local = registry.clone();
     let cfg_local = config.clone();
     tokio::spawn(async move {
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap_or_default();
@@ -150,7 +275,15 @@ pub fn spawn_background_loops(registry: PeerRegistry, config: MeshConfig) {
 
         loop {
             let llm_ok = check_llm_health(&client, &cfg_local.llm.local_endpoint).await;
-            let info = sample_local_node(&reg_local.local_node_id, &cfg_local, llm_ok);
+            let owned = reg_local.owned_pids_snapshot().await;
+            let rpc_active = *reg_local.rpc_worker_active.read().await;
+            let info = sample_local_node_with_pids(
+                &reg_local.local_node_id,
+                &cfg_local,
+                llm_ok,
+                rpc_active,
+                &owned,
+            );
             *reg_local.local.write().await = info;
             tokio::time::sleep(interval).await;
         }
@@ -167,15 +300,37 @@ pub fn spawn_background_loops(registry: PeerRegistry, config: MeshConfig) {
         });
     }
 
-    // 3. Peer HTTP telemetry sync loop
+    // 2b. Automatic Tailscale peer discovery (works across Wi-Fi AP isolation & VPNs)
+    let reg_ts = registry.clone();
+    let default_port = config.listen_port();
+    tokio::spawn(async move {
+        loop {
+            let ts_peers = tokio::task::spawn_blocking(discover_tailscale_peer_ips)
+                .await
+                .unwrap_or_default();
+            if !ts_peers.is_empty() {
+                let mut eps = reg_ts.discovered_endpoints.write().await;
+                for (host, ip) in ts_peers {
+                    let key = format!("ts:{}", host);
+                    let url = format!("http://{}:{}", ip, default_port);
+                    eps.entry(key).or_insert(url);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
+    });
+
+    // 3. Peer HTTP telemetry sync loop (deduplicated by node_id)
     let reg_peers = registry.clone();
     let cfg_peers = config.clone();
     tokio::spawn(async move {
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap_or_default();
         let interval = Duration::from_secs(cfg_peers.telemetry.poll_interval_secs.max(2));
+        let mut endpoint_to_node_id: HashMap<String, String> = HashMap::new();
 
         loop {
             let endpoints: Vec<(String, String)> = reg_peers
@@ -187,8 +342,10 @@ pub fn spawn_background_loops(registry: PeerRegistry, config: MeshConfig) {
                 .collect();
 
             let local_ep = reg_peers.local.read().await.endpoint.clone();
+            let mut reachable_node_ids = HashSet::new();
+            let mut failing_node_ids = HashSet::new();
 
-            for (key, ep) in endpoints {
+            for (_key, ep) in endpoints {
                 if ep == local_ep {
                     continue;
                 }
@@ -199,22 +356,112 @@ pub fn spawn_background_loops(registry: PeerRegistry, config: MeshConfig) {
                             if peer_info.node_id == reg_peers.local_node_id {
                                 continue;
                             }
-                            // Normalize endpoint to the reachable LAN URL
+                            let nid = peer_info.node_id.clone();
                             peer_info.endpoint = ep.clone();
-                            reg_peers.peers.write().await.insert(key, peer_info);
+                            peer_info.llm_endpoint = normalize_peer_llm_endpoint(
+                                &ep,
+                                peer_info.llm_endpoint.as_deref(),
+                            );
+                            endpoint_to_node_id.insert(ep.clone(), nid.clone());
+                            reachable_node_ids.insert(nid.clone());
+                            reg_peers.peers.write().await.insert(nid, peer_info);
                         }
                     }
                     _ => {
-                        if let Some(existing) = reg_peers.peers.write().await.get_mut(&key) {
-                            existing.status = NodeStatus::Offline;
-                            existing.status_reason = Some("Unreachable / asleep".to_string());
+                        if let Some(nid) = endpoint_to_node_id.get(&ep) {
+                            failing_node_ids.insert(nid.clone());
                         }
+                    }
+                }
+            }
+
+            // Only mark a previously-seen node Offline if NONE of its endpoints succeeded this cycle
+            for nid in failing_node_ids {
+                if !reachable_node_ids.contains(&nid) {
+                    if let Some(existing) = reg_peers.peers.write().await.get_mut(&nid) {
+                        existing.status = NodeStatus::Offline;
+                        existing.status_reason = Some("Unreachable / asleep".to_string());
                     }
                 }
             }
             tokio::time::sleep(interval).await;
         }
     });
+}
+
+/// Discovers this machine's own Tailscale IPv4 (`100.x.y.z`) if Tailscale is running.
+pub fn detect_tailscale_self_ipv4() -> Option<String> {
+    let candidates = [
+        "tailscale",
+        "/usr/local/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        r"C:\Program Files\Tailscale\tailscale.exe",
+    ];
+    for bin in candidates {
+        let Ok(out) = std::process::Command::new(bin).args(["ip", "-4"]).output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        if let Some(ip) = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("100.") && l.contains('.'))
+        {
+            return Some(ip.to_string());
+        }
+    }
+    None
+}
+
+/// Discovers online Tailscale peers (`(hostname, ipv4)`) via `tailscale status --json`.
+pub fn discover_tailscale_peer_ips() -> Vec<(String, String)> {
+    let candidates = [
+        "tailscale",
+        "/usr/local/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        r"C:\Program Files\Tailscale\tailscale.exe",
+    ];
+    for bin in candidates {
+        let Ok(out) = std::process::Command::new(bin)
+            .args(["status", "--json"])
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            continue;
+        };
+        let Some(peers_obj) = val.get("Peer").and_then(|p| p.as_object()) else {
+            return Vec::new();
+        };
+        let mut results = Vec::new();
+        for (_k, peer) in peers_obj {
+            if !peer.get("Online").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let host = peer
+                .get("HostName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("peer")
+                .to_string();
+            if let Some(ips) = peer.get("TailscaleIPs").and_then(|v| v.as_array()) {
+                if let Some(ipv4) = ips
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .find(|ip| ip.contains('.'))
+                {
+                    results.push((host, ipv4.to_string()));
+                }
+            }
+        }
+        return results;
+    }
+    Vec::new()
 }
 
 async fn run_mdns_loop(registry: PeerRegistry, config: MeshConfig) -> Result<()> {
@@ -314,10 +561,13 @@ fn detect_gpus(
     free_ram_gb: f64,
     busy_util_threshold: u32,
     min_free_vram_gb: f64,
+    owned_pids: &HashSet<u32>,
 ) -> Vec<GpuDevice> {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
-        if let Some(nv_gpus) = detect_nvidia_nvml(busy_util_threshold, min_free_vram_gb) {
+        if let Some(nv_gpus) =
+            detect_nvidia_nvml(busy_util_threshold, min_free_vram_gb, owned_pids)
+        {
             if !nv_gpus.is_empty() {
                 return nv_gpus;
             }
@@ -339,14 +589,20 @@ fn detect_gpus(
         // macOS typically allows ~75% of unified memory to be wired for Metal GPU
         let gpu_budget_gb = (total_ram_gb * 0.75 * 10.0).round() / 10.0;
         let gpu_free_gb = (free_ram_gb.min(gpu_budget_gb) * 10.0).round() / 10.0;
-        let external_busy = gpu_free_gb < min_free_vram_gb;
-        let busy_reason = if external_busy {
-            Some(format!(
-                "Unified memory low ({:.1} GB free < {:.1} GB threshold)",
-                gpu_free_gb, min_free_vram_gb
-            ))
+        // On macOS, sysinfo::available_memory() fluctuates under active Metal/MLX/llama.cpp
+        // allocations. When locAIl itself owns a running LLM/RPC process, never self-evict.
+        let (external_busy, busy_reason) = if !owned_pids.is_empty() {
+            (false, None)
+        } else if gpu_free_gb < min_free_vram_gb {
+            (
+                true,
+                Some(format!(
+                    "Unified memory low ({:.1} GB free < {:.1} GB threshold)",
+                    gpu_free_gb, min_free_vram_gb
+                )),
+            )
         } else {
-            None
+            (false, None)
         };
         let _ = busy_util_threshold;
         return vec![GpuDevice {
@@ -362,6 +618,7 @@ fn detect_gpus(
 
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = owned_pids;
         vec![GpuDevice {
             name: "CPU / System Memory".to_string(),
             vendor: "cpu".to_string(),
@@ -379,7 +636,12 @@ fn detect_gpus(
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-fn detect_nvidia_nvml(busy_util_threshold: u32, min_free_vram_gb: f64) -> Option<Vec<GpuDevice>> {
+fn detect_nvidia_nvml(
+    busy_util_threshold: u32,
+    min_free_vram_gb: f64,
+    owned_pids: &HashSet<u32>,
+) -> Option<Vec<GpuDevice>> {
+    use nvml_wrapper::enums::device::UsedGpuMemory;
     use nvml_wrapper::Nvml;
 
     let nvml = Nvml::init().ok()?;
@@ -392,17 +654,57 @@ fn detect_nvidia_nvml(busy_util_threshold: u32, min_free_vram_gb: f64) -> Option
             let mem = dev.memory_info().ok();
             let util = dev.utilization_rates().ok();
 
-            let total_gb = mem
-                .as_ref()
-                .map(|m| bytes_to_gb(m.total))
-                .unwrap_or(0.0);
-            let free_gb = mem
-                .as_ref()
-                .map(|m| bytes_to_gb(m.free))
-                .unwrap_or(0.0);
+            let total_gb = mem.as_ref().map(|m| bytes_to_gb(m.total)).unwrap_or(0.0);
+            let free_gb = mem.as_ref().map(|m| bytes_to_gb(m.free)).unwrap_or(0.0);
             let util_pct = util.map(|u| u.gpu).unwrap_or(0);
 
-            let (external_busy, busy_reason) = if util_pct >= busy_util_threshold {
+            let mut foreign_heavy_proc = false;
+            if let Ok(procs) = dev.running_graphics_processes() {
+                for p in procs {
+                    if !owned_pids.contains(&p.pid) {
+                        // On Windows WDDM, desktop compositors (dwm.exe) report Unavailable;
+                        // only treat processes with measured >512 MiB VRAM as heavy external workloads.
+                        let is_heavy = match p.used_gpu_memory {
+                            UsedGpuMemory::Used(b) => b > 512 * 1024 * 1024,
+                            UsedGpuMemory::Unavailable => false,
+                        };
+                        if is_heavy {
+                            foreign_heavy_proc = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !foreign_heavy_proc {
+                if let Ok(procs) = dev.running_compute_processes() {
+                    for p in procs {
+                        if !owned_pids.contains(&p.pid) {
+                            let is_heavy = match p.used_gpu_memory {
+                                UsedGpuMemory::Used(b) => b > 512 * 1024 * 1024,
+                                UsedGpuMemory::Unavailable => false,
+                            };
+                            if is_heavy {
+                                foreign_heavy_proc = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // If locAIl owns an active LLM/RPC process on this GPU and no foreign heavy process
+            // is running, do not self-evict on high utilization or model VRAM allocation.
+            let (external_busy, busy_reason) = if !owned_pids.is_empty() && !foreign_heavy_proc {
+                (false, None)
+            } else if foreign_heavy_proc && (util_pct >= busy_util_threshold || free_gb < min_free_vram_gb) {
+                (
+                    true,
+                    Some(format!(
+                        "External GPU workload detected ({}% util, {:.1} GB free)",
+                        util_pct, free_gb
+                    )),
+                )
+            } else if util_pct >= busy_util_threshold {
                 (
                     true,
                     Some(format!(
@@ -625,4 +927,28 @@ fn detect_lan_ip() -> Option<String> {
 
 fn bytes_to_gb(bytes: u64) -> f64 {
     ((bytes as f64) / 1_073_741_824.0 * 10.0).round() / 10.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_loopback_llm_endpoint_to_peer_host() {
+        assert_eq!(
+            normalize_peer_llm_endpoint("http://100.68.17.88:7777", Some("http://127.0.0.1:8080"))
+                .as_deref(),
+            Some("http://100.68.17.88:8080")
+        );
+        assert_eq!(
+            normalize_peer_llm_endpoint("http://192.168.50.226:7777", Some("http://localhost:11434/v1"))
+                .as_deref(),
+            Some("http://192.168.50.226:11434/v1")
+        );
+        assert_eq!(
+            normalize_peer_llm_endpoint("http://100.68.17.88:7777", Some("http://10.0.0.5:8080"))
+                .as_deref(),
+            Some("http://10.0.0.5:8080")
+        );
+    }
 }

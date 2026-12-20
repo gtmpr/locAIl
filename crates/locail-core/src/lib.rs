@@ -56,6 +56,10 @@ pub struct NodeInfo {
     pub detected_agents: Vec<DetectedAgent>,
     #[serde(default = "default_priority_weight")]
     pub priority_weight: f64,
+    #[serde(default)]
+    pub rpc_worker_running: bool,
+    #[serde(default = "default_rpc_port")]
+    pub rpc_port: u16,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -426,6 +430,8 @@ mod tests {
             cli_adapters: vec![],
             detected_agents: vec![],
             priority_weight: 1.5,
+            rpc_worker_running: false,
+            rpc_port: 50052,
             updated_at: now,
         };
         let node_busy = NodeInfo {
@@ -458,6 +464,8 @@ mod tests {
             cli_adapters: vec!["claude".into(), "agy".into()],
             detected_agents: vec![],
             priority_weight: 1.0,
+            rpc_worker_running: false,
+            rpc_port: 50052,
             updated_at: now,
         };
 

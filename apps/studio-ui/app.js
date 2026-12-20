@@ -140,10 +140,16 @@ function computeFitBadge(sizeGb) {
   const idleNodes = latestPeers.filter(n => n.status === 'IDLE');
   const needed = sizeGb * 1.15;
   const single = idleNodes.find(n => (n.gpus || []).some(g => g.free_vram_gb >= needed));
-  if (single) return `<span class="badge FIT">Fits on ${single.name}</span>`;
+  if (single) return `<span class="badge FIT">Fastest on ${escapeHtml(single.name)}</span>`;
   const totalIdle = idleNodes.reduce((sum, n) => sum + (n.gpus || []).reduce((s, g) => s + g.free_vram_gb, 0), 0);
-  if (totalIdle >= needed) return `<span class="badge POOL">Needs Pool (${totalIdle.toFixed(0)}GB idle)</span>`;
+  if (totalIdle >= needed) return `<span class="badge POOL">Pool Recommended (${totalIdle.toFixed(0)}GB idle)</span>`;
   return `<span class="badge BIG">Exceeds idle VRAM</span>`;
+}
+
+function modelNeedsPool(sizeGb) {
+  const idleNodes = latestPeers.filter(n => n.status === 'IDLE');
+  const needed = sizeGb * 1.15;
+  return !idleNodes.some(n => (n.gpus || []).some(g => g.free_vram_gb >= needed));
 }
 
 function getLocalCliAdapters() {
@@ -203,22 +209,14 @@ function updateChatReadiness() {
   const runnableClis = latestDetectedAgents.filter(a => a.runnable_via_chat);
   const isCli = isDetectedCliModel(model);
 
-  if (chatMode === 'agent' && isCli) {
-    badge.className = 'badge BUSY';
-    badge.textContent = 'Select a Local GPU model for Agent mode';
-    banner.style.display = 'flex';
-    banner.innerHTML = `<span><b>Autonomous Agent (Zone 3)</b> runs on local GPU models. Switch to <b>Chat</b> for ${escapeHtml(model)}, or pick a local GPU model.</span>
-      <button class="btn-sm btn-primary" onclick="setChatMode('chat')">Switch to Chat</button>`;
-    sendBtn.disabled = true;
-    return;
-  }
-
   if (isCli) {
     badge.className = 'badge IDLE';
-    badge.textContent = `Ready (${model})`;
+    badge.textContent = chatMode === 'agent' ? `Agent Ready (${model})` : `Ready (${model})`;
     banner.style.display = 'none';
     sendBtn.disabled = false;
-    input.placeholder = `Message ${model}... (⌘/Ctrl + Enter to send)`;
+    input.placeholder = chatMode === 'agent'
+      ? `Describe an autonomous task for ${model} (runs safely in Zone 3)...`
+      : `Message ${model}... (⌘/Ctrl + Enter to send)`;
     return;
   }
 
@@ -359,8 +357,35 @@ async function refresh() {
     document.getElementById('clusterHeadline').textContent = `${idleCount}/${peers.length} IDLE` + (busyCount ? ` · ${busyCount} BUSY` : '');
     document.getElementById('clusterMeta').textContent = `${totalIdleGb.toFixed(1)} GB free VRAM/Unified`;
     document.getElementById('llmMiniStatus').textContent = llm.llm_running
-      ? `LLM: Running (pid ${llm.llm_pid})`
+      ? (llm.llm_ready ? `LLM: Ready (pid ${llm.llm_pid})` : `LLM: Loading (pid ${llm.llm_pid})`)
       : (llm.rpc_worker_running ? `RPC Worker: :${llm.rpc_worker_port}` : 'LLM: Idle');
+
+    const poolBadge = document.getElementById('llmPoolBadge');
+    const poolMeta = document.getElementById('activePoolMeta');
+    const logDetails = document.getElementById('llmLogDetails');
+    const logTailEl = document.getElementById('llmLogTail');
+    if (llm.llm_running) {
+      poolBadge.className = llm.llm_ready ? 'badge IDLE' : 'badge BUSY';
+      poolBadge.textContent = llm.llm_ready ? 'Ready' : 'Loading...';
+      const rpcStr = (llm.llm_rpc_peers || []).length
+        ? ` · Pooled RPC: ${llm.llm_rpc_peers.join(', ')}`
+        : ' · Single-node';
+      poolMeta.textContent = `Model: ${llm.llm_model || 'unknown'} (pid ${llm.llm_pid}, port ${llm.llm_port})${rpcStr}`;
+    } else if (llm.rpc_worker_running) {
+      poolBadge.className = 'badge IDLE';
+      poolBadge.textContent = 'RPC Worker';
+      poolMeta.textContent = `Serving as remote GPU worker on port ${llm.rpc_worker_port} (pid ${llm.rpc_worker_pid})`;
+    } else {
+      poolBadge.className = 'badge OFFLINE';
+      poolBadge.textContent = 'Stopped';
+      poolMeta.textContent = 'No local LLM running. Launch a GGUF below or run on an idle peer.';
+    }
+    if (llm.llm_log_tail) {
+      logDetails.style.display = 'block';
+      logTailEl.textContent = llm.llm_log_tail;
+    } else {
+      logDetails.style.display = 'none';
+    }
 
     const banner = document.getElementById('engineBanner');
     const ist = eng.install_state || {};
@@ -402,8 +427,8 @@ async function refresh() {
         <div class="meta" style="margin-bottom:10px;font-family:var(--mono)">${n.os}/${n.arch} · weight=${(n.priority_weight || 1).toFixed(1)} · ${n.endpoint}</div>
         ${n.status_reason ? `<div class="meta" style="color:var(--amber);margin-bottom:8px;">${n.status_reason}</div>` : ''}
         ${gpus}
-        <div class="meta" style="padding-top:8px;border-top:1px solid var(--border);">
-          LLM: <b>${n.llm_reachable ? 'Ready' : 'Stopped'}</b> &nbsp;·&nbsp; CLIs: <b>${(n.cli_adapters || []).join(', ') || 'none'}</b>
+        <div class="meta" style="padding-top:8px;border-top:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span>LLM: <b>${n.llm_reachable ? 'Ready' : 'Stopped'}</b>${n.rpc_worker_running ? ` · <span class="badge IDLE">RPC :${n.rpc_port || 50052}</span>` : ''} &nbsp;·&nbsp; CLIs: <b>${(n.cli_adapters || []).join(', ') || 'none'}</b></span>
         </div>
       </div>`;
     }).join('');
@@ -423,6 +448,7 @@ async function refresh() {
     const pm = modelsData.peers || [];
     const modelRows = pm.flatMap(p => (p.files || []).map(f => {
       const escPath = f.relative_path.replace(/'/g, "\\'");
+      const needsPool = modelNeedsPool(f.size_bytes / 1073741824);
       return `<div class="row" style="padding:9px 0;border-bottom:1px solid var(--border);">
         <div>
           <b style="font-size:13px">${f.relative_path}</b>
@@ -430,8 +456,8 @@ async function refresh() {
         </div>
         <div style="display:flex;gap:6px;">
           ${p.is_local
-            ? `<button class="btn-sm" onclick="launchModel('${escPath}', false)">Run Local</button><button class="btn-sm btn-primary" onclick="launchModel('${escPath}', true)">Pool GPUs</button>`
-            : `<button class="btn-sm" onclick="pullModel('${p.endpoint}','${f.blake3}','${escPath}')">Pull via LAN</button>`}
+            ? `<button class="btn-sm ${needsPool ? '' : 'btn-primary'}" onclick="launchModel('${escPath}', false)">Run Local</button><button class="btn-sm ${needsPool ? 'btn-primary' : ''}" onclick="launchModel('${escPath}', true)">Pool GPUs</button>`
+            : `<button class="btn-sm btn-primary" onclick="launchOnPeer('${p.endpoint}','${escPath}','${escapeHtml(p.node)}')">Run on ${escapeHtml(p.node)}</button><button class="btn-sm" onclick="pullModel('${p.endpoint}','${f.blake3}','${escPath}')">Pull via LAN</button>`}
         </div>
       </div>`;
     }));
@@ -597,7 +623,7 @@ async function sendMessage() {
       const resp = await fetch('/api/agent/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ goal: raw, workspace: activeWorkspace, model, max_steps: 6 })
+        body: JSON.stringify({ goal: raw, workspace: activeWorkspace, model, max_steps: 6, auto_escalate_frontier: true })
       });
       if (!resp.ok) {
         agentEl.querySelector('.msg-body').innerHTML = `<span style="color:var(--red)">${escapeHtml(await resp.text())}</span>`;
@@ -618,11 +644,20 @@ async function sendMessage() {
             const b64 = btoa(unescape(encodeURIComponent(e.content)));
             const escWs = activeWorkspace.replace(/'/g, "\\'");
             const escRel = e.relative_path.replace(/'/g, "\\'");
-            return `<div class="row" style="padding:6px 8px;background:#080b10;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;"><code>${escapeHtml(e.relative_path)}</code><button class="btn-sm btn-primary" onclick="applyProposedEdit('${escWs}','${escRel}','${b64}')">Apply to Zone 1</button></div>`;
+            const diffHtml = e.diff_preview ? `<details style="margin-top:6px;"><summary class="meta" style="cursor:pointer;">Preview Diff</summary><pre class="code-box" style="margin-top:4px;">${escapeHtml(e.diff_preview)}</pre></details>` : '';
+            return `<div style="padding:8px;background:#080b10;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;"><div class="row" style="margin:0;"><code>${escapeHtml(e.relative_path)}</code><button class="btn-sm btn-primary" onclick="applyProposedEdit('${escWs}','${escRel}','${b64}')">Apply to Zone 1</button></div>${diffHtml}</div>`;
           }).join('') + `</div>`
         : '';
-      agentEl.querySelector('.msg-head').innerHTML = `<span>Autonomous Agent · ${escapeHtml(res.routed_node)}</span><span>${(res.steps || []).length} steps · Cleaned: ${res.sandbox_cleaned_up}</span>`;
+      const escBadge = res.escalated_to ? ` · <span class="badge POOL">Escalated → ${escapeHtml(res.escalated_to)}</span>` : '';
+      agentEl.querySelector('.msg-head').innerHTML = `<span>Autonomous Agent · ${escapeHtml(res.routed_node)}${escBadge}</span><span>${(res.steps || []).length} steps · Cleaned: ${res.sandbox_cleaned_up}</span>`;
       agentEl.querySelector('.msg-body').innerHTML = `${renderMarkdown(res.summary)}${stepsHtml}${artifactsHtml}${editsHtml}`;
+      const pB64 = btoa(unescape(encodeURIComponent(raw)));
+      const rB64 = btoa(unescape(encodeURIComponent(res.summary || '')));
+      agentEl.insertAdjacentHTML('beforeend',
+        `<div style="margin-top:8px;display:flex;justify-content:flex-end;">
+          <button class="btn-sm btn-ghost" onclick="saveGoldenFromChat('${escapeHtml(res.routed_node)}','${pB64}','${rB64}')">Save Fix as Golden Example</button>
+        </div>`
+      );
       chatHistory.push({ role: 'user', content: raw }, { role: 'assistant', content: res.summary });
     } catch (e) {
       agentEl.querySelector('.msg-body').innerHTML = `<span style="color:var(--red)">${escapeHtml(String(e))}</span>`;
@@ -660,7 +695,10 @@ async function sendMessage() {
     });
     const routedNode = resp.headers.get('X-Locail-Node') || model;
     const distilled = resp.headers.get('X-Locail-Distilled');
-    metaEl.textContent = `Node: ${routedNode}` + (distilled ? ` · Distilled: ${distilled}` : '');
+    const autoloaded = resp.headers.get('X-Locail-AutoLoaded');
+    metaEl.textContent = `Node: ${routedNode}`
+      + (autoloaded ? ` · Auto-Loaded: ${autoloaded}` : '')
+      + (distilled ? ` · Distilled: ${distilled}` : '');
 
     if (!resp.ok) {
       bodyEl.innerHTML = `<span style="color:var(--red)">${escapeHtml(await resp.text())}</span>`;
@@ -672,6 +710,8 @@ async function sendMessage() {
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let full = '';
+      let thinking = '';
+      let tokenChunks = 0;
       let buf = '';
       while (true) {
         const { done, value } = await reader.read();
@@ -685,24 +725,39 @@ async function sendMessage() {
           if (data === '[DONE]') continue;
           try {
             const parsed = JSON.parse(data);
+            const rDelta = parsed.choices?.[0]?.delta?.reasoning_content || '';
             const delta = parsed.choices?.[0]?.delta?.content || '';
-            if (delta) {
-              full += delta;
-              bodyEl.innerHTML = renderMarkdown(full);
+            if (rDelta) { thinking += rDelta; tokenChunks++; }
+            if (delta) { full += delta; tokenChunks++; }
+            if (rDelta || delta) {
+              const thinkHtml = thinking
+                ? `<details style="margin-bottom:8px;"><summary class="meta" style="cursor:pointer;">Reasoning...</summary><pre class="code-box" style="margin-top:4px;">${escapeHtml(thinking)}</pre></details>`
+                : '';
+              bodyEl.innerHTML = thinkHtml + (full ? renderMarkdown(full) : '<span class="meta">Thinking...</span>');
+              const elapsed = Math.max(0.1, (performance.now() - t0) / 1000);
+              metaEl.textContent = `Node: ${routedNode} · ${(tokenChunks / elapsed).toFixed(1)} tok/s`;
               log.scrollTop = log.scrollHeight;
             }
           } catch {}
         }
       }
-      finalAssistantText = full;
-      metaEl.textContent = `Node: ${routedNode}` + (distilled ? ` · Distilled: ${distilled}` : '') + ` · ${((performance.now() - t0) / 1000).toFixed(1)}s`;
+      finalAssistantText = full || thinking;
+      const totalSecs = Math.max(0.1, (performance.now() - t0) / 1000);
+      const tps = tokenChunks > 0 ? ` · ${(tokenChunks / totalSecs).toFixed(1)} tok/s` : '';
+      metaEl.textContent = `Node: ${routedNode}`
+        + (autoloaded ? ` · Auto-Loaded` : '')
+        + (distilled ? ` · Distilled: ${distilled}` : '')
+        + `${tps} · ${totalSecs.toFixed(1)}s`;
       chatHistory.push({ role: 'assistant', content: full });
     } else {
       const data = await resp.json();
       const text = data.choices?.[0]?.message?.content || JSON.stringify(data, null, 2);
       finalAssistantText = text;
       bodyEl.innerHTML = renderMarkdown(text);
-      metaEl.textContent = `Node: ${routedNode} · ${((performance.now() - t0) / 1000).toFixed(1)}s`;
+      const tps = data.timings?.predicted_per_second
+        ? ` · ${data.timings.predicted_per_second.toFixed(1)} tok/s`
+        : '';
+      metaEl.textContent = `Node: ${routedNode}${tps} · ${((performance.now() - t0) / 1000).toFixed(1)}s`;
       chatHistory.push({ role: 'assistant', content: text });
     }
 
@@ -769,8 +824,41 @@ async function launchModel(filename, pooled) {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model_path: filename })
   });
-  if (!r.ok) toast('Launch failed: ' + await r.text(), 'err');
-  else toast(pooled ? 'GPU Pool started!' : 'Local LLM started!');
+  if (!r.ok) {
+    toast('Launch failed: ' + await r.text(), 'err');
+  } else if (pooled) {
+    const data = await r.json();
+    const nodes = (data.pooled_nodes || []).join(' + ');
+    const skipped = (data.skipped_peers || []).map(s => `${s.node}: ${s.reason}`).join('; ');
+    toast(`GPU Pool started on: ${nodes}` + (skipped ? ` (Skipped: ${skipped})` : ''));
+  } else {
+    toast('Local LLM started!');
+  }
+  await refresh();
+}
+
+async function launchOnPeer(peerEndpoint, filename, nodeName) {
+  toast(`Launching ${filename} on ${nodeName}...`);
+  const r = await fetch('/api/peers/launch', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ peer_endpoint: peerEndpoint, model_path: filename })
+  });
+  if (!r.ok) toast('Remote launch failed: ' + await r.text(), 'err');
+  else toast(`Started ${filename} on ${nodeName}!`);
+  await refresh();
+}
+
+async function addManualPeer() {
+  const inp = document.getElementById('manualPeerUrl');
+  const ep = inp.value.trim();
+  if (!ep) return;
+  const r = await fetch('/api/peers/add', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ endpoint: ep })
+  });
+  if (!r.ok) return toast(await r.text(), 'err');
+  inp.value = '';
+  toast('Added peer: ' + ep);
   await refresh();
 }
 
@@ -839,7 +927,7 @@ async function runEphemeralJob() {
   metaRow.style.display = 'flex';
   metaRow.innerHTML = `
     <span class="badge ${ok ? 'IDLE' : 'OFFLINE'}">${ok ? 'EXIT 0 (PASS)' : 'EXIT ' + res.exit_code + ' (FAIL)'}</span>
-    <span class="meta">Node: <b>${res.executed_on || 'local'}</b> · Duration: <b>${res.duration_ms}ms</b> · Cleaned up: <b>${res.cleaned_up}</b></span>
+    <span class="meta">Node: <b>${res.executed_on || 'local'}</b>${res.synced_files ? ` · Synced: <b>${res.synced_files} files</b>` : ''} · Duration: <b>${res.duration_ms}ms</b> · Cleaned up: <b>${res.cleaned_up}</b></span>
   `;
   out.textContent = [res.stdout, res.stderr].filter(Boolean).join('\n--- STDERR ---\n') || '(no output)';
   await refresh();

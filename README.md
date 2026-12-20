@@ -6,19 +6,22 @@ Designed for developers with heterogeneous personal hardware (e.g., an Apple Sil
 
 ---
 
-## Status: What's Done (v0.10.0 — locAIl Studio)
+## Status: What's Done (v0.11.0 — locAIl Studio)
 
 | Component | Status | Details |
 | :--- | :---: | :--- |
+| **Tailscale + mDNS Discovery & Self-Eviction Guard (v0.11)** | Done | Zero-config `_locail._tcp.local.` mDNS + automatic **Tailscale (`100.x.y.z`) peer discovery**, manual peer persistence (`/api/peers/add`), remote loopback `llm_endpoint` rewriting, and **owned-PID NVML/macOS guards** so active local LLMs & Windows WDDM compositors never trigger false self-eviction. |
+| **On-Demand Auto-Load, Streaming Sync & Failover (v0.11)** | Done | Cold-start `/v1/chat/completions` auto-loads a matching cached `.gguf` on the highest-ranked IDLE GPU (`X-Locail-AutoLoaded`), displays live **`tok/s`**, fails over across IDLE nodes, uses `.blake3-cache.json` + constant-RAM streaming blob transfers, and **auto-syncs Zone 1 folders** on remote GPU dispatch. |
+| **Hybrid Local + Frontier Autonomous Agent (v0.11)** | Done | Zone 3 Autonomous Agent runs on local GPUs or installed CLIs (`claude`, `agy`) with optional frontier auto-escalation, `<think>` / `reasoning_content` + multi-JSON tool parsing, inline **diff previews**, and **Golden Example** saving. |
 | **Learn, Coach & Tier 1 Local Distillation (v0.10)** | Done | Local-only opt-in session recording with one-click **Learn & Coach Me** (`/api/learn/analyze`): drafts reusable **`SKILL.md`** skills, gives prompting/productivity feedback, saves **Golden Examples**, automatically injects matching skills & examples into local GPU prompts (`X-Locail-Distilled`), and exports **ChatML JSONL** ready for Tier 2 Unsloth QLoRA training. |
 | **Native OS Folder Picker & Modern Studio UI (v0.9.2)** | Done | One-click **`+ Choose Folder`** opens native Finder (macOS), FolderBrowserDialog (Windows), or zenity/kdialog (Linux); crisp SVG sidebar, toast notifications, and in-app Apply-to-File modal. |
 | **Native macOS `locAIl.app` DMG & Singleton Controls (v0.8)** | Done | `locail-macos-arm64.dmg` ships a real draggable **`locAIl.app`** + `/Applications` shortcut (runs silently without a Terminal window, inherits Homebrew/CLI/Antigravity PATH), cross-platform singleton check, `locail stop`, and in-UI **Quit Daemon**. |
 | **Local Autonomous Agent Loop & Visual Artifacts (v0.9)** | Done | Toggle **Autonomous Agent (Zone 3 Sandbox)** in Chat (`/api/agent/run`): local GPUs run a multi-step `list_files` → `read_file` → `write_file` → `run_command` → `finish` loop inside a delete-after-use sandbox, harvest newly generated **Playwright screenshots & Python/matplotlib plots** inline (`/api/artifacts/*`), and present verified **Proposed Edits** with one-click **Apply to Zone 1**. |
-| **Zero-Setup Engine Auto-Installer** | Done | One-click **Auto-Install llama.cpp** right from the Model Hub banner — downloads the matching CUDA/Metal/Linux `llama-server` & `rpc-server` release into Zone 2 (`~/.cache/locail/bin/`) with zero global PATH pollution. |
+| **Zero-Setup Engine Auto-Installer** | Done | One-click **Auto-Install llama.cpp** right from the Model Hub banner — downloads the matching CUDA (`+ cudart`), Metal, or Linux `llama-server` & `ggml-rpc-server` release into Zone 2 (`~/.cache/locail/bin/`) with zero global PATH pollution. |
 | **Built-in Vibe-Coding Edit / Apply Loop** | Done | Every code block in Chat has an **Apply to File** button (`/api/workspace/apply`) with optional **Zone 3 ephemeral pre-flight test verification** (only writes to Zone 1 if the sandbox test passes) + automatic Git Diff refresh. |
 | **Modular Studio Desktop UI (`apps/studio-ui/`)** | Done | Built from scratch (100% MIT / Apache-2.0) with a left-rail desktop layout, smart readiness guard when no local LLM is running, persistent granted Zone 1 folders, clickable File Tree + Code Preview + Attach to Chat + Inline Git Diff. |
 | **Hugging Face GGUF Search, Fit Badges & Live Downloader** | Done | Search HF Hub GGUF models with live **Hardware Fit Badges** (*Fits on node* vs *Needs Pool*), engine readiness banner, and streaming downloads into Zone 4 with real-time progress bar & MB/s (`/api/hf/*`). |
-| **One-Click "Pool All Idle GPUs"** | Done | Auto-starts `rpc-server` on every IDLE LAN peer (skipping BUSY gaming PCs) and launches `llama-server --rpc ...` in one click (`/api/pool/start`, `/api/pool/stop`). |
+| **One-Click "Pool All Idle GPUs"** | Done | Auto-starts `ggml-rpc-server -c` (with tensor caching & TCP verification) on every IDLE peer (skipping BUSY gaming PCs) and launches `llama-server --rpc ...` in one click (`/api/pool/start`, `/api/pool/stop`), paired with Smart Single-vs-Pool fit badges. |
 | **Symmetric Peer Daemon (`locail` / `locail up`)** | Done | Single ~10 MB Rust binary; double-clicking auto-creates config, starts the daemon, and opens `http://127.0.0.1:7777`. |
 | **LAN Auto-Discovery (`mDNS`) & Dynamic GPU Telemetry** | Done | Zero-config `_locail._tcp.local.` discovery + direct **NVML FFI** (Windows/Linux), **AMD ROCm** (Linux), Apple Silicon unified memory (macOS), configurable `priority_weight`, and **Gaming Auto-Evict**. |
 | **OpenAI-Compatible Router (`/v1`) & Subscription CLIs** | Done | Streaming `/v1/chat/completions` across IDLE local GPUs + official headless `claude -p` & `agy -p` adapters. |
@@ -26,10 +29,10 @@ Designed for developers with heterogeneous personal hardware (e.g., an Apple Sil
 | **Trusted LAN Folder/Model Sync & Stdio MCP Server** | Done | Multi-peer BLAKE3 delta sync for `.locailignore`-filtered Zone 1 folders & Zone 4 models, inline Git diff viewer, and `locail mcp` / `locail install-mcp`. |
 | **Cached CI & Automated GitHub Releases** | Done | GitHub Actions publishes `locail-macos-arm64.dmg`, `locail-windows-x86_64.exe`, and `locail-linux-x86_64` to GitHub Releases on `v*` tags. |
 
-### Next Iteration Roadmap (v0.6.0)
-- **Auto-download `llama-server` / `rpc-server`** (CUDA on Windows, Metal on macOS) on first click if not already on PATH.
-- **NAT-traversing `iroh` (`iroh-blobs`) QUIC transport** for away-from-home P2P folder & model torrenting.
-- **Native macOS `.app` menu-bar & Windows system tray wrapper** (Tauri).
+### Next Iteration Roadmap
+- **Tier 2 One-Click QLoRA Distillation:** Dispatch an ephemeral Zone 3 `uv` Unsloth QLoRA job to an idle GPU from `examples.jsonl` and hot-load the resulting `.gguf` LoRA via `--lora`.
+- **OS Login Service & Wake-on-LAN:** `locail service install` (`launchd` / Task Scheduler / `systemd`) and Wake-on-LAN / Sleep controls in Compute Mesh.
+- **Native Tray Wrapper:** Optional system tray / menu-bar wrapper.
 
 ---
 

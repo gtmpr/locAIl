@@ -438,8 +438,23 @@ Sessions:
     )
 }
 
+pub fn strip_think_blocks(raw: &str) -> String {
+    let mut out = raw.to_string();
+    while let Some(start) = out.find("<think>") {
+        if let Some(end_rel) = out[start..].find("</think>") {
+            let end = start + end_rel + "</think>".len();
+            out.replace_range(start..end, "");
+        } else {
+            out.truncate(start);
+            break;
+        }
+    }
+    out
+}
+
 pub fn parse_coach_json(raw: &str) -> Result<CoachAnalysis> {
-    let trimmed = raw.trim();
+    let cleaned = strip_think_blocks(raw);
+    let trimmed = cleaned.trim();
     let slice = match (trimmed.find('{'), trimmed.rfind('}')) {
         (Some(s), Some(e)) if e > s => &trimmed[s..=e],
         _ => trimmed,

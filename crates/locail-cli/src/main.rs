@@ -5,7 +5,8 @@ use locail_router::engine::EngineManager;
 use locail_router::learning::LearningStore;
 use locail_router::supervisor::LlmSupervisor;
 use locail_router::{
-    build_router, load_persisted_folders, spawn_busy_eviction_watcher, AppState,
+    build_router, load_persisted_folders, load_persisted_peers, spawn_busy_eviction_watcher,
+    AppState,
 };
 use locail_sandbox::{
     gc_audit, gc_sweep, run_ephemeral, run_ephemeral_test, EphemeralRunRequest,
@@ -221,9 +222,10 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
 
             zones.ensure_dirs()?;
             let registry = PeerRegistry::new(&config);
+            load_persisted_peers(&zones.cache_root, &registry).await;
             spawn_background_loops(registry.clone(), config.clone());
 
-            let supervisor = LlmSupervisor::new();
+            let supervisor = LlmSupervisor::with_registry(zones.cache_root.clone(), registry.clone());
             spawn_busy_eviction_watcher(
                 registry.clone(),
                 supervisor.clone(),
@@ -244,7 +246,10 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
                 engine,
                 learning,
                 allowed_folders: Arc::new(tokio::sync::RwLock::new(persisted_folders)),
-                http: reqwest::Client::new(),
+                http: reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .unwrap_or_default(),
             };
             let app = build_router(state);
             let listener = tokio::net::TcpListener::bind(&config.node.listen_addr).await?;
@@ -328,6 +333,8 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
                 shell_command: None,
                 delete_after_use: !keep,
                 timeout_secs: Some(300),
+                sync_from_peer: None,
+                sync_folder_name: None,
             };
             let res = run_ephemeral(&zones, &req).await?;
             print!("{}", res.stdout);

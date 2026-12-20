@@ -19,6 +19,10 @@ pub struct EphemeralRunRequest {
     pub delete_after_use: bool,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub sync_from_peer: Option<String>,
+    #[serde(default)]
+    pub sync_folder_name: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -236,6 +240,8 @@ pub async fn run_ephemeral_test(
         shell_command: req.shell_command.clone(),
         delete_after_use: true,
         timeout_secs: req.timeout_secs.or(Some(600)),
+        sync_from_peer: None,
+        sync_folder_name: None,
     };
     let res = run_ephemeral(zones, &run_req).await?;
     let passed = res.exit_code == 0;
@@ -503,6 +509,8 @@ mod tests {
             shell_command: Some("echo zero-clutter-ok".into()),
             delete_after_use: true,
             timeout_secs: Some(10),
+            sync_from_peer: None,
+            sync_folder_name: None,
         };
         let res = run_ephemeral(&zones, &req).await.unwrap();
         assert_eq!(res.exit_code, 0);
