@@ -353,6 +353,8 @@ async function refresh() {
     const busyCount = peers.filter(n => n.status === 'BUSY').length;
     const totalIdleGb = peers.filter(n => n.status === 'IDLE')
       .reduce((sum, n) => sum + (n.gpus || []).reduce((s, g) => s + g.free_vram_gb, 0), 0);
+    document.getElementById('clusterDot').style.background = 'var(--emerald)';
+    document.getElementById('clusterDot').style.boxShadow = '0 0 8px var(--emerald)';
     document.getElementById('appVersion').textContent = `v${eng.version} · MIT`;
     document.getElementById('clusterHeadline').textContent = `${idleCount}/${peers.length} IDLE` + (busyCount ? ` · ${busyCount} BUSY` : '');
     document.getElementById('clusterMeta').textContent = `${totalIdleGb.toFixed(1)} GB free VRAM/Unified`;
@@ -469,7 +471,12 @@ async function refresh() {
     document.getElementById('traces').innerHTML = tr.length
       ? tr.map(t => `<details style="margin-bottom:8px;"><summary class="meta" style="cursor:pointer;">${escapeHtml(t.name)}</summary><pre class="code-box" style="margin-top:6px;">${escapeHtml(t.preview)}</pre></details>`).join('')
       : 'No failed test traces stored.';
-  } catch (e) { console.error(e); }
+  } catch (e) {
+    document.getElementById('clusterHeadline').textContent = 'Daemon Offline';
+    document.getElementById('clusterMeta').textContent = 'Relaunch locAIl.app to reconnect';
+    document.getElementById('clusterDot').style.background = '#ef4444';
+    document.getElementById('clusterDot').style.boxShadow = '0 0 8px #ef4444';
+  }
 }
 
 async function loadWorkspaceInspector() {
@@ -536,10 +543,14 @@ function usePrompt(text) {
 
 async function shutdownDaemon() {
   if (!confirm('Stop the locAIl background daemon and release local VRAM?')) return;
-  await fetch('/api/shutdown', { method: 'POST' });
-  document.getElementById('clusterHeadline').textContent = 'Stopped';
+  try {
+    await fetch('/api/shutdown', { method: 'POST' });
+  } catch {}
+  document.getElementById('clusterHeadline').textContent = 'Daemon Stopped';
+  document.getElementById('clusterMeta').textContent = 'Relaunch locAIl.app to restart';
   document.getElementById('clusterDot').style.background = '#ef4444';
-  toast('locAIl daemon stopped.');
+  document.getElementById('clusterDot').style.boxShadow = '0 0 8px #ef4444';
+  toast('locAIl daemon stopped. You can close this tab or relaunch locAIl.app.', 'ok');
 }
 
 async function applyProposedEdit(ws, rel, contentB64) {

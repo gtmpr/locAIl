@@ -22,12 +22,12 @@ mkdir -p "$LOG_DIR"
 # Ensure macOS LaunchServices GUI apps inherit Homebrew, local CLI, and Antigravity app binaries
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/Library/Application Support/Antigravity/bin:/Applications/Antigravity.app/Contents/Resources/app/bin:$PATH"
 # Singleton check: if already running, just open Studio UI without spawning a second daemon
-if curl -sf http://127.0.0.1:7777/health >/dev/null 2>&1; then
+if curl -sf --max-time 2 http://127.0.0.1:7777/health >/dev/null 2>&1; then
   open "http://127.0.0.1:7777"
   exit 0
 fi
-nohup "$DIR/locail-bin" up > "$LOG_DIR/locail.log" 2>&1 &
-exit 0
+# Use exec so macOS LaunchServices keeps the daemon alive as the .app process itself
+exec "$DIR/locail-bin" up > "$LOG_DIR/locail.log" 2>&1
 WRAPPER
 chmod +x "$APP/Contents/MacOS/locail"
 
