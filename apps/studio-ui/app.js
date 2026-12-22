@@ -1481,5 +1481,79 @@ async function probeMcpServer(id) {
   toast(`${id} ready (${(d.tools || []).length} tools): ${names.slice(0, 120)}`);
 }
 
+async function refreshMeshWorkers() {
+  const bar = document.getElementById('meshWorkersBar');
+  if (!bar) return;
+  bar.textContent = 'Probing reachable IDLE inference workers...';
+  try {
+    const r = await fetch('/api/mesh/workers');
+    if (!r.ok) { bar.textContent = 'Failed to probe workers.'; return; }
+    const d = await r.json();
+    const workers = d.workers || [];
+    if (!workers.length) {
+      bar.innerHTML = '<span style="color:var(--amber)">No reachable IDLE LLM workers found.</span>';
+      return;
+    }
+    bar.innerHTML = workers.map((w, i) =>
+      `<span class="badge IDLE" style="margin-right:6px;">#${i + 1} ${escapeHtml(w.node)} · ${escapeHtml(w.label)} (${escapeHtml(w.vendor)}, score ${w.speed_score})</span>`
+    ).join('');
+  } catch (e) {
+    bar.textContent = 'Error probing workers: ' + String(e);
+  }
+}
+
+async function runParallelDispatch() {
+  const raw = (document.getElementById('dispatchTasksInput')?.value || '').trim();
+  const maxTokens = parseInt(document.getElementById('dispatchMaxTokens')?.value || '500', 10) || 500;
+  const out = document.getElementById('dispatchResults');
+  const btn = document.getElementById('dispatchRunBtn');
+  if (!raw) return toast('Enter at least one prompt (one per line).', 'err');
+  const lines = raw.split('\n').map(l => l.trim()).filter(Boolean);
+  const tasks = lines.map((prompt, idx) => ({ id: `task-${idx + 1}`, prompt, max_tokens: maxTokens }));
+
+  btn.disabled = true;
+  btn.textContent = 'Dispatching...';
+  out.innerHTML = `<div class="meta">Running ${tasks.length} task(s) concurrently across idle GPUs...</div>`;
+  try {
+    await refreshMeshWorkers();
+    const r = await fetch('/api/mesh/dispatch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tasks, temperature: 0.1 })
+    });
+    if (!r.ok) {
+      out.innerHTML = `<div class="meta" style="color:var(--red)">${escapeHtml(await r.text())}</div>`;
+      return;
+    }
+    const d = await r.json();
+    const workersHtml = (d.workers_used || []).map(w =>
+      `<span class="badge IDLE" style="margin-right:6px;">${escapeHtml(w.node)} (${escapeHtml(w.label)}): ${w.tasks_completed} task(s) · ${w.avg_tok_s} tok/s</span>`
+    ).join('');
+    const tasksHtml = (d.results || []).map(t =>
+      `<details style="margin-top:8px;padding:8px;background:#080b10;border:1px solid var(--border);border-radius:8px;">
+        <summary class="meta" style="cursor:pointer;">
+          <b>${escapeHtml(t.id)}</b> → <b>${escapeHtml(t.node)}</b> (${escapeHtml(t.worker_label)}) · ${t.wall_seconds}s · ${t.completion_tokens} tok · <b>${t.tok_s} tok/s</b>${t.error ? ` · <span style="color:var(--red)">${escapeHtml(t.error)}</span>` : ''}
+        </summary>
+        <pre class="code-box" style="margin-top:6px;max-height:260px;">${escapeHtml(t.content || t.error || '')}</pre>
+      </details>`
+    ).join('');
+    out.innerHTML = `
+      <div class="stat-grid" style="grid-template-columns:repeat(3,1fr);margin-bottom:8px;">
+        <div class="stat-box"><div class="meta">Wall Time</div><div class="stat-val">${d.wall_seconds}s</div></div>
+        <div class="stat-box"><div class="meta">Total Tokens</div><div class="stat-val">${d.total_completion_tokens}</div></div>
+        <div class="stat-box"><div class="meta">Aggregate Throughput</div><div class="stat-val" style="color:var(--emerald)">${d.aggregate_tok_s} tok/s</div></div>
+      </div>
+      <div style="margin-bottom:6px;">${workersHtml}</div>
+      ${tasksHtml}
+    `;
+    toast(`Dispatched ${tasks.length} tasks at ${d.aggregate_tok_s} tok/s aggregate.`);
+  } catch (e) {
+    out.innerHTML = `<div class="meta" style="color:var(--red)">${escapeHtml(String(e))}</div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Run Parallel Dispatch';
+  }
+}
+
 refresh();
 setInterval(refresh, 3000);

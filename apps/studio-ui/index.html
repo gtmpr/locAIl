@@ -16,7 +16,7 @@
         </div>
         <div>
           <div class="brand-name">locAIl Studio</div>
-          <div class="brand-sub" id="appVersion">v0.14.3 · MIT</div>
+          <div class="brand-sub" id="appVersion">v0.15.0 · MIT</div>
         </div>
       </div>
 
@@ -262,6 +262,24 @@
           </div>
         </div>
         <div id="nodes" class="mesh-grid">Loading compute nodes...</div>
+
+        <div class="panel" style="margin-top:16px;">
+          <div class="row" style="margin-bottom:8px;">
+            <div>
+              <div class="panel-title" style="margin:0;">Parallel Multi-Node Dispatch (Work-Stealing Queue)</div>
+              <div class="meta">Fans independent prompts concurrently across all reachable <code>IDLE</code> GPUs with zero per-token network overhead.</div>
+            </div>
+            <button class="btn-sm" onclick="refreshMeshWorkers()">Probe Workers</button>
+          </div>
+          <div id="meshWorkersBar" class="meta" style="margin-bottom:10px;">Click <b>Probe Workers</b> to inspect live ranked endpoints.</div>
+          <label class="field-label">Tasks (one prompt per line)</label>
+          <textarea id="dispatchTasksInput" rows="4" style="width:100%;font-family:var(--mono);font-size:12px;" placeholder="Write a Python function to validate emails&#10;Write unit tests for email validation&#10;Write a short docstring and README usage snippet"></textarea>
+          <div class="row" style="margin-top:8px;">
+            <span class="meta">Max tokens/task: <input id="dispatchMaxTokens" type="number" value="500" min="50" max="4096" style="width:80px;" /></span>
+            <button class="btn-primary btn-sm" id="dispatchRunBtn" onclick="runParallelDispatch()">Run Parallel Dispatch</button>
+          </div>
+          <div id="dispatchResults" style="margin-top:12px;"></div>
+        </div>
       </section>
 
       <!-- VIEW 4: SANDBOXES & TESTS -->
