@@ -6,10 +6,11 @@ Designed for developers with heterogeneous personal hardware (e.g., an Apple Sil
 
 ---
 
-## Status: What's Done (v0.14.0 — locAIl Studio)
+## Status: What's Done (v0.14.3 — locAIl Studio)
 
 | Component | Status | Details |
 | :--- | :---: | :--- |
+| **Qwen XML Tool Parsing, Pool Routing & Windows CUDA RPC Retry (v0.14.3)** | Done | Added Qwen/Unsloth `<tool_call><function=...><parameter=...>` XML parser + `8192` token budget in `agent.rs`; prioritized active local/pooled `llama-server` (`:8080`) over external runtimes for `coder-fast`; added 5s TCP readiness retry in `post_pool_start` for Windows `ggml-rpc-server.exe` CUDA init. |
 | **Agent Permission Modes, Native Tool Calling, Checkpoints & Live Traces (v0.14)** | Done | Toggle **`Sandbox & Review` / `Auto-Apply Verified` / `Direct Edit`** in Agent mode; native OpenAI `tools[]` function calling with JSON fallback and surgical **`edit_file`** (search/replace); automatic **file checkpoints & one-click Undo** (`/api/workspace/undo`); **live SSE streaming step traces** (`/api/agent/run-stream`); and **Tier 2 One-Click QLoRA Dispatcher** (`/api/learn/train-qlora`) generating ephemeral Zone 3 Unsloth QLoRA scripts from saved Golden Examples. |
 | **MCP Client, Browser Tools & Streaming Reasoning Fix (v0.13)** | Done | Built-in **stdio JSON-RPC 2.0 MCP client** registry (`/api/mcp/servers`) with `mcp_call` tool, plus `open_browser` and `fetch_url` tools inside the Autonomous Agent loop; persistent DOM `<details>` streaming so Reasoning blocks stay open smoothly. |
 | **Live Runtime Discovery & Hardware-Optimal Search (v0.12)** | Done | Auto-probes **Unsloth Studio (`:8888`)**, **LM Studio (`:1234`)**, **Ollama (`:11434`)**, **MLX/vLLM (`:8000`)**, and **Jan (`:1337`)**; scans **LM Studio / Unsloth** models read-only; detects **Apple Silicon MLX/Splash** and **CUDA Compute Capability** (`NVFP4` on SM 10+, `FP8` on SM 8.9+, `GGUF` universally) to rank Hugging Face search results and Chat models automatically. |

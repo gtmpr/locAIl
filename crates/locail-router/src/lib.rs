@@ -1341,22 +1341,29 @@ async fn post_pool_start(
                         .unwrap_or(50052) as u16;
                     if let Some(host) = extract_host_from_url(&node.endpoint) {
                         let addr = format!("{}:{}", host, port);
-                        match tokio::time::timeout(
-                            Duration::from_secs(2),
-                            tokio::net::TcpStream::connect(&addr),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => {
-                                rpc_peers.push(addr);
-                                pooled_nodes.push(node.name);
+                        let mut connected = false;
+                        for _ in 0..10 {
+                            if matches!(
+                                tokio::time::timeout(
+                                    Duration::from_secs(1),
+                                    tokio::net::TcpStream::connect(&addr),
+                                )
+                                .await,
+                                Ok(Ok(_))
+                            ) {
+                                connected = true;
+                                break;
                             }
-                            _ => {
-                                skipped_peers.push(json!({
-                                    "node": node.name,
-                                    "reason": format!("RPC port {} unreachable over TCP (check firewall)", addr)
-                                }));
-                            }
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                        if connected {
+                            rpc_peers.push(addr);
+                            pooled_nodes.push(node.name);
+                        } else {
+                            skipped_peers.push(json!({
+                                "node": node.name,
+                                "reason": format!("RPC port {} unreachable over TCP (check firewall)", addr)
+                            }));
                         }
                     }
                 }

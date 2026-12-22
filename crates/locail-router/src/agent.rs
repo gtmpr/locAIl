@@ -244,17 +244,6 @@ pub async fn run_autonomous_agent_with_events(
                 ));
                 break 'outer;
             }
-            // If user selected a generic alias (e.g. coder-fast) and this server has a model loaded, prefer it
-            if explicit_server_id.is_none() {
-                if let Some(loaded) = srv.loaded_models.first() {
-                    live_runtime_target = Some((
-                        format!("{} ({})", node.name, srv.label),
-                        format!("{}/v1/chat/completions", srv.endpoint.trim_end_matches('/')),
-                        loaded.clone(),
-                    ));
-                    break 'outer;
-                }
-            }
         }
     }
 
@@ -266,37 +255,68 @@ pub async fn run_autonomous_agent_with_events(
             req.model
         );
     } else {
-        let target_node = registry
-            .best_idle_llm_node(Some(&req.model))
-            .await
-            .or(registry.best_idle_llm_node(None).await);
-
-        let Some(target_node) = target_node else {
-            if req.auto_escalate_frontier {
-                if let Some(cli) = fallback_cli {
-                    return run_frontier_cli_agent(
-                        zones,
-                        &cli.id,
-                        &cli.binary_or_path,
-                        req,
-                        Some(cli.id.clone()),
-                    )
-                    .await;
-                }
-            }
-            anyhow::bail!("No IDLE local LLM node is reachable. Start a local model in Model Hub first.");
+        // Prefer active local/pooled llama-server on :8080 first; otherwise best_idle_llm_node
+        let target_node = if local_node.llm_reachable
+            && local_node
+                .llm_endpoint
+                .as_deref()
+                .map(|u| u.contains(":8080"))
+                .unwrap_or(false)
+        {
+            Some(local_node.clone())
+        } else {
+            registry
+                .best_idle_llm_node(Some(&req.model))
+                .await
+                .or(registry.best_idle_llm_node(None).await)
         };
 
-        let llm_base = target_node
-            .llm_endpoint
-            .as_deref()
-            .unwrap_or("http://127.0.0.1:8080")
-            .trim_end_matches('/');
-        (
-            target_node.name,
-            format!("{}/v1/chat/completions", llm_base),
-            config.resolve_model_alias(&req.model),
-        )
+        if let Some(target_node) = target_node {
+            let llm_base = target_node
+                .llm_endpoint
+                .as_deref()
+                .unwrap_or("http://127.0.0.1:8080")
+                .trim_end_matches('/');
+            (
+                target_node.name,
+                format!("{}/v1/chat/completions", llm_base),
+                config.resolve_model_alias(&req.model),
+            )
+        } else {
+            let mut fallback_runtime = None;
+            'rt_fallback: for node in &ranked_nodes {
+                if node.status == NodeStatus::Offline {
+                    continue;
+                }
+                for srv in &node.discovered_servers {
+                    if let Some(loaded) = srv.loaded_models.first() {
+                        fallback_runtime = Some((
+                            format!("{} ({})", node.name, srv.label),
+                            format!("{}/v1/chat/completions", srv.endpoint.trim_end_matches('/')),
+                            loaded.clone(),
+                        ));
+                        break 'rt_fallback;
+                    }
+                }
+            }
+            if let Some(rt) = fallback_runtime {
+                rt
+            } else {
+                if req.auto_escalate_frontier {
+                    if let Some(cli) = fallback_cli {
+                        return run_frontier_cli_agent(
+                            zones,
+                            &cli.id,
+                            &cli.binary_or_path,
+                            req,
+                            Some(cli.id.clone()),
+                        )
+                        .await;
+                    }
+                }
+                anyhow::bail!("No IDLE local LLM node is reachable. Start a local model in Model Hub first.");
+            }
+        }
     };
 
     let perm_mode = match req.permission_mode.as_str() {
@@ -403,7 +423,7 @@ Prefer `edit_file` for surgical edits. Always verify edits with `run_command` wh
             "tools": tools_schema,
             "tool_choice": "auto",
             "temperature": 0.1,
-            "max_tokens": 2048,
+            "max_tokens": 8192,
             "stream": false
         });
         let resp = http
@@ -426,8 +446,10 @@ Prefer `edit_file` for surgical edits. Always verify edits with `run_command` wh
             .trim()
             .to_string();
 
-        // Prefer native OpenAI `tool_calls[0]` when present; fallback to JSON parsing
-        let parsed = parse_native_tool_call(&body).or_else(|| parse_tool_json(&reply));
+        // Prefer native OpenAI `tool_calls[0]`, then Qwen XML `<tool_call>`, then raw JSON fallback
+        let parsed = parse_native_tool_call(&body)
+            .or_else(|| parse_xml_tool_call(&reply))
+            .or_else(|| parse_tool_json(&reply));
         let Some((tool, args)) = parsed else {
             if step_idx == 1 && !nudged_tool_use && !reply.is_empty() {
                 nudged_tool_use = true;
@@ -926,6 +948,81 @@ pub fn parse_native_tool_call(body: &Value) -> Option<(String, Value)> {
     Some((name, args))
 }
 
+pub fn parse_xml_tool_call(raw: &str) -> Option<(String, Value)> {
+    let cleaned = strip_think_blocks(raw);
+    let tc_start = cleaned.find("<tool_call>")?;
+    let after_tc = &cleaned[tc_start + "<tool_call>".len()..];
+    let body = match after_tc.find("</tool_call>") {
+        Some(end) => &after_tc[..end],
+        None => after_tc,
+    }
+    .trim();
+
+    // Format A: <tool_call>{"name":"...", "arguments":{...}}</tool_call>
+    if body.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(body) {
+            if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                let args = v
+                    .get("arguments")
+                    .or_else(|| v.get("args"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                return Some((name.to_string(), args));
+            }
+            if let Some(name) = v.get("tool").and_then(|n| n.as_str()) {
+                let args = v.get("args").cloned().unwrap_or_else(|| json!({}));
+                return Some((name.to_string(), args));
+            }
+        }
+    }
+
+    // Format B: <function=name><parameter=key>val</parameter>...</function>
+    let fn_start = body.find("<function=")?;
+    let rest_fn = &body[fn_start + "<function=".len()..];
+    let fn_gt = rest_fn.find('>')?;
+    let fn_name = rest_fn[..fn_gt].trim().to_string();
+    if fn_name.is_empty() {
+        return None;
+    }
+
+    let mut params_region = &rest_fn[fn_gt + 1..];
+    if let Some(fn_end) = params_region.rfind("</function>") {
+        params_region = &params_region[..fn_end];
+    }
+
+    let mut map = serde_json::Map::new();
+    let mut cursor = params_region;
+    while let Some(p_start) = cursor.find("<parameter=") {
+        let after_p = &cursor[p_start + "<parameter=".len()..];
+        let Some(p_gt) = after_p.find('>') else {
+            break;
+        };
+        let key = after_p[..p_gt].trim().to_string();
+        let val_start = &after_p[p_gt + 1..];
+        let (raw_val, next_cursor) = match val_start.find("</parameter>") {
+            Some(end_idx) => (&val_start[..end_idx], &val_start[end_idx + "</parameter>".len()..]),
+            None => break,
+        };
+        let trimmed_val = raw_val
+            .strip_prefix('\n')
+            .unwrap_or(raw_val)
+            .strip_suffix('\n')
+            .unwrap_or(raw_val)
+            .to_string();
+        let parsed_val = if (trimmed_val.starts_with('{') && trimmed_val.ends_with('}'))
+            || (trimmed_val.starts_with('[') && trimmed_val.ends_with(']'))
+        {
+            serde_json::from_str::<Value>(&trimmed_val).unwrap_or(Value::String(trimmed_val))
+        } else {
+            Value::String(trimmed_val)
+        };
+        map.insert(key, parsed_val);
+        cursor = next_cursor;
+    }
+
+    Some((fn_name, Value::Object(map)))
+}
+
 pub fn parse_tool_json(raw: &str) -> Option<(String, Value)> {
     let cleaned = strip_think_blocks(raw);
     let trimmed = cleaned.trim();
@@ -1093,6 +1190,15 @@ mod tests {
         let html = "<html><body><h1>Hello</h1><p>World &amp; AI</p></body></html>";
         let plain = strip_html_tags(html);
         assert_eq!(plain, "Hello World &amp; AI");
+    }
+
+    #[test]
+    fn parses_qwen_xml_tool_call() {
+        let raw = "<tool_call>\n<function=write_file>\n<parameter=path>\nserver.py\n</parameter>\n<parameter=content>\nprint(1)\n</parameter>\n</function>\n</tool_call>";
+        let (tool, args) = parse_xml_tool_call(raw).unwrap();
+        assert_eq!(tool, "write_file");
+        assert_eq!(args["path"], "server.py");
+        assert_eq!(args["content"], "print(1)");
     }
 
     #[test]
