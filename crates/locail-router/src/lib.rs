@@ -2204,6 +2204,46 @@ async fn openai_models(State(state): State<AppState>) -> Json<Value> {
 }
 
 /// OpenAI-compatible `/v1/chat/completions` smart router with automatic IDLE-node selection & fallback.
+fn summarize_workspace_for_prompt(root: &std::path::Path, max_entries: usize) -> (usize, String) {
+    let mut entries = Vec::new();
+    let skip_dirs = [".git", "node_modules", "target", ".venv", "__pycache__", "dist"];
+    fn walk(dir: &std::path::Path, root: &std::path::Path, skip: &[&str], out: &mut Vec<String>, limit: usize) {
+        if out.len() >= limit {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut items: Vec<_> = rd.flatten().collect();
+        items.sort_by_key(|e| e.file_name());
+        for e in items {
+            if out.len() >= limit {
+                return;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let path = e.path();
+            if path.is_dir() {
+                if skip.contains(&name.as_str()) {
+                    continue;
+                }
+                walk(&path, root, skip, out, limit);
+            } else {
+                let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                out.push(format!("- {} ({} bytes)", rel, size));
+            }
+        }
+    }
+    walk(root, root, &skip_dirs, &mut entries, max_entries);
+    let count = entries.len();
+    let text = if entries.is_empty() {
+        "(empty folder)".to_string()
+    } else {
+        entries.join("\n")
+    };
+    (count, text)
+}
+
 async fn openai_chat_completions(
     State(state): State<AppState>,
     Json(mut payload): Json<Value>,
@@ -2281,10 +2321,22 @@ async fn openai_chat_completions(
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("model".to_string(), json!(resolved_model));
         obj.remove("workspace");
+        let mut system_blocks: Vec<String> = Vec::new();
+        if let Some(ref ws) = verified_workspace {
+            let listing = summarize_workspace_for_prompt(std::path::Path::new(ws), 80);
+            system_blocks.push(format!(
+                "You are running inside locAIl Studio with read-only awareness of the user's granted Zone 1 folder:\nPath: {}\n\nFiles ({}):\n{}\n\nYou can answer questions about this folder layout directly. If the user asks you to open/read many files, edit files, or run commands/tests, tell them to switch the top toggle to **Autonomous Agent** mode so locAIl can execute tools inside a Zone 3 sandbox.",
+                ws, listing.0, listing.1
+            ));
+        }
         if let Some((sys_ctx, sk_n, ex_n)) = distilled_meta {
             distilled_header = format!("{} skills, {} examples", sk_n, ex_n);
+            system_blocks.push(sys_ctx);
+        }
+        if !system_blocks.is_empty() {
+            let combined = system_blocks.join("\n\n");
             if let Some(msgs) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
-                msgs.insert(0, json!({ "role": "system", "content": sys_ctx }));
+                msgs.insert(0, json!({ "role": "system", "content": combined }));
             }
         }
     }

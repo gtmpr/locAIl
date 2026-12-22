@@ -16,7 +16,7 @@
         </div>
         <div>
           <div class="brand-name">locAIl Studio</div>
-          <div class="brand-sub" id="appVersion">v0.14.0 · MIT</div>
+          <div class="brand-sub" id="appVersion">v0.14.1 · MIT</div>
         </div>
       </div>
 
@@ -313,7 +313,7 @@
         <div class="view-header">
           <div>
             <h2>Learn, Coach &amp; Local Distillation</h2>
-            <p class="meta">One-click analysis of local sessions to draft reusable <code>SKILL.md</code> skills, coach your prompting habits, and auto-inject verified Golden Examples into your local GPUs.</p>
+            <p class="meta">One-click analysis of local sessions to draft reusable <code>SKILL.md</code> skills, coach your prompting habits, and automatically teach your local GPUs using your saved best Q&amp;As.</p>
           </div>
           <div class="row" style="margin:0;">
             <select id="coachAnalyzer" class="select-pill">
@@ -347,7 +347,7 @@
 
           <div class="panel">
             <div class="row" style="margin-bottom:10px;">
-              <div class="panel-title" style="margin:0;">Golden Examples (Tier 1 Distillation &amp; Tier 2 QLoRA Dataset)</div>
+              <div class="panel-title" style="margin:0;">Saved Best Answers <span class="meta" style="font-weight:400;">(Teaches local GPUs via prompt injection &amp; LoRA fine-tuning)</span></div>
               <div style="display:flex;gap:6px;">
                 <button class="btn-sm btn-primary" onclick="trainQlora()">Train LoRA (Tier 2)</button>
                 <a href="/api/learn/export-jsonl" class="btn-sm" style="text-decoration:none;color:var(--text);border:1px solid var(--border-strong);border-radius:7px;padding:4px 9px;font-size:11.5px;">Export QLoRA JSONL</a>
@@ -355,7 +355,7 @@
               </div>
             </div>
             <div id="qloraJobBox" style="display:none;margin-bottom:10px;padding:10px;background:#080b10;border:1px solid var(--border);border-radius:8px;"></div>
-            <div id="savedExamplesList" class="meta">No golden examples saved yet. Click "Save as Golden" on any great chat response.</div>
+            <div id="savedExamplesList" class="meta">No saved answers yet. Click <b>★ Teach Local AI</b> on any great chat or agent reply — your local GPUs reuse them automatically and can fine-tune (LoRA) on them.</div>
           </div>
         </div>
       </section>

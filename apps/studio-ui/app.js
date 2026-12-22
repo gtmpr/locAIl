@@ -822,7 +822,7 @@ async function sendMessage() {
       agentEl.insertAdjacentHTML('beforeend',
         `<div style="margin-top:8px;display:flex;justify-content:flex-end;gap:6px;">
           ${res.checkpoint_id ? `<button class="btn-sm btn-ghost" onclick="undoCheckpoint('${escapeHtml(res.checkpoint_id)}')">Undo Checkpoint</button>` : ''}
-          <button class="btn-sm btn-ghost" onclick="saveGoldenFromChat('${escapeHtml(res.routed_node)}','${pB64}','${rB64}')">Save Fix as Golden Example</button>
+          <button class="btn-sm btn-ghost" title="Save this Q&amp;A so your local GPUs reuse it as an example and can fine-tune (LoRA) on it later" onclick="saveGoldenFromChat('${escapeHtml(res.routed_node)}','${pB64}','${rB64}')">★ Teach Local AI (Save Fix)</button>
         </div>`
       );
       if (res.applied_to_zone1) {
@@ -979,7 +979,7 @@ async function sendMessage() {
       const rB64 = btoa(unescape(encodeURIComponent(finalAssistantText)));
       assistantEl.insertAdjacentHTML('beforeend',
         `<div style="margin-top:8px;display:flex;justify-content:flex-end;">
-          <button class="btn-sm btn-ghost" onclick="saveGoldenFromChat('${model}','${pB64}','${rB64}')">Save as Golden Example</button>
+          <button class="btn-sm btn-ghost" title="Save this Q&amp;A so your local GPUs reuse it as an example and can fine-tune (LoRA) on it later" onclick="saveGoldenFromChat('${model}','${pB64}','${rB64}')">★ Teach Local AI</button>
         </div>`
       );
     }
@@ -1249,7 +1249,7 @@ async function saveGoldenFromChat(backend, promptB64, respB64) {
     body: JSON.stringify({ title, tags, prompt, response, source_backend: backend })
   });
   if (r.ok) {
-    toast('Saved to Golden Example Bank (auto-injected into local GPUs)');
+    toast('Saved! Your local GPUs will learn from this Q&A.');
     await refresh();
   }
 }
@@ -1260,7 +1260,7 @@ function renderLearnState(data) {
   document.getElementById('learnStatsGrid').innerHTML = `
     <div class="stat-box"><div class="meta">Recorded Turns</div><div class="stat-val">${st.session_turns}</div></div>
     <div class="stat-box"><div class="meta">Approved Skills</div><div class="stat-val" style="color:var(--emerald)">${st.skills_count}</div></div>
-    <div class="stat-box"><div class="meta">Golden Examples</div><div class="stat-val">${st.golden_examples_count}</div></div>
+    <div class="stat-box"><div class="meta">Saved Best Q&amp;As</div><div class="stat-val">${st.golden_examples_count}</div></div>
     <div class="stat-box"><div class="meta">Tier 2 QLoRA Readiness</div><div class="stat-val">${st.golden_examples_count} / ${st.qlora_recommended_min}</div></div>
   `;
 
@@ -1290,7 +1290,7 @@ function renderLearnState(data) {
         </div>
         <div class="meta">${escapeHtml((e.prompt || '').slice(0, 140))}</div>
       </div>`).join('')
-    : 'No golden examples saved yet. Click "Save as Golden Example" on any great response in Chat.';
+    : 'No saved answers yet. Click <b>★ Teach Local AI</b> on any great reply — your local GPUs reuse them automatically.';
 }
 
 async function runCoachAnalysis() {
@@ -1323,7 +1323,7 @@ async function runCoachAnalysis() {
     <div style="padding:10px;background:#080b10;border:1px solid var(--border);border-radius:9px;margin-bottom:8px;">
       <div class="row">
         <b>Example: ${escapeHtml(e.title)}</b>
-        <button class="btn-sm btn-primary" onclick="approveProposedExample(${idx})">Approve Golden Example</button>
+        <button class="btn-sm btn-primary" onclick="approveProposedExample(${idx})">Save to Teach Local AI</button>
       </div>
       <div class="meta">${escapeHtml((e.prompt || '').slice(0, 180))}</div>
     </div>`).join('');
@@ -1332,7 +1332,7 @@ async function runCoachAnalysis() {
     <div style="font-size:13.5px;margin-bottom:10px;">${escapeHtml(res.summary || '')}</div>
     ${fbHtml ? `<div class="panel-title" style="margin-bottom:6px;">Prompting &amp; Productivity Feedback</div><ul style="margin:0 0 14px 18px;font-size:13px;color:var(--text);">${fbHtml}</ul>` : ''}
     ${skHtml ? `<div class="panel-title" style="margin-bottom:6px;">Drafted Reusable Skills</div>${skHtml}` : ''}
-    ${exHtml ? `<div class="panel-title" style="margin-bottom:6px;">Suggested Golden Examples</div>${exHtml}` : ''}
+    ${exHtml ? `<div class="panel-title" style="margin-bottom:6px;">Suggested Best Answers (Teach Local AI)</div>${exHtml}` : ''}
   `;
 }
 

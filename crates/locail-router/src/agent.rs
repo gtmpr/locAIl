@@ -349,15 +349,26 @@ Prefer `edit_file` for surgical edits. Always verify edits with `run_command` wh
         system_prompt.push_str(&distilled);
     }
 
+    let mut dummy_modified = Vec::new();
+    let initial_files = execute_sandbox_tool(&exec_root, "list_files", &json!({}), &mut dummy_modified, http, mcp_registry).await;
     let mut messages = vec![
         json!({ "role": "system", "content": system_prompt }),
-        json!({ "role": "user", "content": format!("Goal: {}", req.goal) }),
+        json!({
+            "role": "user",
+            "content": format!(
+                "Goal: {}\n\nWorkspace path: {}\nInitial workspace files:\n{}",
+                req.goal,
+                req.workspace.display(),
+                initial_files
+            )
+        }),
     ];
 
     let mut steps = Vec::new();
     let mut modified_paths: Vec<String> = Vec::new();
     let mut final_summary = String::new();
     let mut any_cmd_failed = false;
+    let mut nudged_tool_use = false;
     let mut created_checkpoint = false;
     let max_steps = req.max_steps.clamp(1, 12);
     let tools_schema = build_agent_tools_schema();
@@ -395,6 +406,15 @@ Prefer `edit_file` for surgical edits. Always verify edits with `run_command` wh
         // Prefer native OpenAI `tool_calls[0]` when present; fallback to JSON parsing
         let parsed = parse_native_tool_call(&body).or_else(|| parse_tool_json(&reply));
         let Some((tool, args)) = parsed else {
+            if step_idx == 1 && !nudged_tool_use && !reply.is_empty() {
+                nudged_tool_use = true;
+                messages.push(json!({ "role": "assistant", "content": reply }));
+                messages.push(json!({
+                    "role": "user",
+                    "content": "You DO have full access to the granted workspace via locAIl tools. Do not say you lack filesystem access. Respond with ONE tool call (e.g. {\"tool\":\"read_file\",\"args\":{\"path\":\"...\"}} or {\"tool\":\"finish\",\"args\":{\"summary\":\"...\"}})."
+                }));
+                continue;
+            }
             final_summary = reply;
             break;
         };
