@@ -2086,15 +2086,22 @@ async fn openai_chat_completions(
         None => (None, requested_model.clone()),
     };
     let ranked_nodes = state.registry.all_nodes_ranked().await;
+    let mut explicit_errors = Vec::new();
     for node in &ranked_nodes {
-        if node.status != NodeStatus::Idle {
+        if node.status == NodeStatus::Offline {
             continue;
         }
+        // Only skip BUSY nodes for implicit auto-routing; allow explicit server::model or already-loaded models.
+        let node_is_busy = node.status != NodeStatus::Idle;
         for srv in &node.discovered_servers {
             let id_matches = explicit_server_id
                 .as_deref()
                 .map(|sid| sid == srv.id)
                 .unwrap_or(true);
+            let is_loaded = srv.loaded_models.iter().any(|m| m == &target_model_id);
+            if node_is_busy && explicit_server_id.is_none() && !is_loaded {
+                continue;
+            }
             if id_matches && srv.models.iter().any(|m| m == &target_model_id) {
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("model".to_string(), json!(target_model_id));
@@ -2104,8 +2111,8 @@ async fn openai_chat_completions(
                     "Routing '{}' -> {} on '{}' ({})",
                     target_model_id, srv.label, node.name, url
                 );
-                if let Ok(upstream) = state.http.post(&url).json(&payload).send().await {
-                    if !upstream.status().is_server_error() {
+                match state.http.post(&url).json(&payload).send().await {
+                    Ok(upstream) if !upstream.status().is_server_error() => {
                         let status = StatusCode::from_u16(upstream.status().as_u16())
                             .unwrap_or(StatusCode::OK);
                         let content_type = upstream
@@ -2124,9 +2131,23 @@ async fn openai_chat_completions(
                         }
                         return Ok(builder.body(body).unwrap());
                     }
+                    Ok(upstream) => {
+                        let st = upstream.status();
+                        let txt = upstream.text().await.unwrap_or_default();
+                        explicit_errors.push(format!("{} ({}): HTTP {} {}", srv.label, node.name, st, txt));
+                    }
+                    Err(e) => {
+                        explicit_errors.push(format!("{} ({}): {}", srv.label, node.name, e));
+                    }
                 }
             }
         }
+    }
+    if explicit_server_id.is_some() && !explicit_errors.is_empty() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("Live runtime error: {}", explicit_errors.join("; ")),
+        ));
     }
 
     let mut candidates = state

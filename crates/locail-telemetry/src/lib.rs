@@ -309,6 +309,18 @@ pub fn spawn_background_loops(registry: PeerRegistry, config: MeshConfig) {
             } else {
                 info.llm_reachable = check_llm_health(&client, &cfg_local.llm.local_endpoint).await;
             }
+            let has_loaded_runtime = servers.iter().any(|s| !s.loaded_models.is_empty());
+            #[cfg(target_os = "macos")]
+            if has_loaded_runtime {
+                info.status = NodeStatus::Idle;
+                info.status_reason = None;
+                for g in &mut info.gpus {
+                    g.external_busy = false;
+                    g.busy_reason = None;
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = has_loaded_runtime;
             info.discovered_servers = servers;
             *reg_local.local.write().await = info;
             tokio::time::sleep(interval).await;
