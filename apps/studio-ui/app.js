@@ -28,6 +28,8 @@ function setChatMode(mode) {
   chatMode = mode;
   document.getElementById('modeChatBtn').classList.toggle('active', mode === 'chat');
   document.getElementById('modeAgentBtn').classList.toggle('active', mode === 'agent');
+  const permSel = document.getElementById('agentPermissionMode');
+  if (permSel) permSel.style.display = mode === 'agent' ? '' : 'none';
   updateChatReadiness();
 }
 
@@ -708,57 +710,128 @@ async function sendMessage() {
       toast('Choose a project folder first before running Autonomous Agent.', 'err');
       return;
     }
+    const permMode = document.getElementById('agentPermissionMode')?.value || 'sandbox';
+    const permLabel = permMode === 'direct' ? 'Direct Edit' : (permMode === 'auto_apply_verified' ? 'Auto-Apply Verified' : 'Sandbox & Review');
     const log = document.getElementById('chatLog');
     if (chatHistory.length === 0) log.innerHTML = '';
-    log.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="msg-head"><span>You · Autonomous Goal</span><span>${model}</span></div>${escapeHtml(raw)}</div>`);
+    log.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="msg-head"><span>You · Autonomous Goal (${escapeHtml(permLabel)})</span><span>${model}</span></div>${escapeHtml(raw)}</div>`);
     const agentEl = document.createElement('div');
     agentEl.className = 'msg assistant';
-    agentEl.innerHTML = `<div class="msg-head"><span>Autonomous Agent (Zone 3 Sandbox)</span><span>Running tool loop...</span></div><div class="msg-body">Cloning workspace via APFS/reflink and executing autonomous steps...</div>`;
+    agentEl.innerHTML = `<div class="msg-head"><span>Autonomous Agent (${escapeHtml(permLabel)})</span><span>Streaming tool loop...</span></div><div class="msg-body"><div class="agent-summary meta">Initializing Zone 3 sandbox and planning steps...</div><div class="agent-steps"></div></div>`;
     log.appendChild(agentEl);
     log.scrollTop = log.scrollHeight;
 
+    const summaryEl = agentEl.querySelector('.agent-summary');
+    const stepsEl = agentEl.querySelector('.agent-steps');
+    const headEl = agentEl.querySelector('.msg-head');
+    const bodyEl = agentEl.querySelector('.msg-body');
+
+    const renderStepHtml = (s) =>
+      `<details style="margin:6px 0;"><summary class="meta" style="cursor:pointer;"><b>Step ${s.step}:</b> <code>${escapeHtml(s.tool)}</code> ${escapeHtml(JSON.stringify(s.args))}</summary><pre class="code-box" style="margin-top:4px;">${escapeHtml(s.output_preview)}</pre></details>`;
+
     try {
-      const resp = await fetch('/api/agent/run', {
+      const resp = await fetch('/api/agent/run-stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ goal: raw, workspace: activeWorkspace, model, max_steps: 6, auto_escalate_frontier: true })
+        body: JSON.stringify({
+          goal: raw,
+          workspace: activeWorkspace,
+          model,
+          max_steps: 6,
+          auto_escalate_frontier: true,
+          permission_mode: permMode
+        })
       });
       if (!resp.ok) {
-        agentEl.querySelector('.msg-body').innerHTML = `<span style="color:var(--red)">${escapeHtml(await resp.text())}</span>`;
+        bodyEl.innerHTML = `<span style="color:var(--red)">${escapeHtml(await resp.text())}</span>`;
         return;
       }
-      const res = await resp.json();
-      const stepsHtml = (res.steps || []).map(s =>
-        `<details style="margin:6px 0;"><summary class="meta" style="cursor:pointer;"><b>Step ${s.step}:</b> <code>${escapeHtml(s.tool)}</code> ${escapeHtml(JSON.stringify(s.args))}</summary><pre class="code-box" style="margin-top:4px;">${escapeHtml(s.output_preview)}</pre></details>`
-      ).join('');
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let res = null;
+      let errMsg = null;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) continue;
+          const payloadStr = trimmed.slice(5).trim();
+          if (!payloadStr || payloadStr === '[DONE]') continue;
+          let evt;
+          try { evt = JSON.parse(payloadStr); } catch { continue; }
+          if (evt.event === 'start') {
+            headEl.innerHTML = `<span>Autonomous Agent · ${escapeHtml(evt.routed_node || model)} (${escapeHtml(permLabel)})</span><span>Running...</span>`;
+          } else if (evt.event === 'step' && evt.step) {
+            stepsEl.insertAdjacentHTML('beforeend', renderStepHtml(evt.step));
+            summaryEl.textContent = `Running step ${evt.step.step}: ${evt.step.tool}...`;
+            log.scrollTop = log.scrollHeight;
+          } else if (evt.event === 'done') {
+            res = evt.result;
+          } else if (evt.event === 'error') {
+            errMsg = evt.error || 'Agent run failed';
+          }
+        }
+      }
+
+      if (errMsg) {
+        bodyEl.innerHTML = `<span style="color:var(--red)">${escapeHtml(errMsg)}</span>`;
+        return;
+      }
+      if (!res) {
+        bodyEl.innerHTML = `<span style="color:var(--red)">Agent stream ended without a final result.</span>`;
+        return;
+      }
+
+      const stepsHtml = (res.steps || []).map(renderStepHtml).join('');
       const artifactsHtml = (res.artifacts || []).length
         ? `<div style="margin-top:10px;"><div class="meta" style="margin-bottom:6px;"><b>Captured Visual Artifacts:</b></div><div style="display:flex;gap:10px;flex-wrap:wrap;">` +
           res.artifacts.map(a => `<a href="${a.url}" target="_blank"><img src="${a.url}" alt="${escapeHtml(a.filename)}" style="max-width:260px;max-height:180px;border-radius:8px;border:1px solid var(--border);" /></a>`).join('') +
           `</div></div>`
         : '';
+      const appliedBadge = res.applied_to_zone1
+        ? ` <span class="badge IDLE">Applied to Zone 1</span>`
+        : '';
+      const undoBtn = res.checkpoint_id
+        ? ` <button class="btn-sm btn-danger" onclick="undoCheckpoint('${escapeHtml(res.checkpoint_id)}')">Undo Changes</button>`
+        : '';
       const editsHtml = (res.proposed_edits || []).length
-        ? `<div style="margin-top:10px;"><div class="meta" style="margin-bottom:6px;"><b>Proposed Edits (Sandbox Verified):</b></div>` +
+        ? `<div style="margin-top:10px;"><div class="row" style="margin-bottom:6px;"><div class="meta"><b>${res.applied_to_zone1 ? 'Applied Edits' : 'Proposed Edits (Sandbox Verified)'}:</b>${appliedBadge}</div>${undoBtn}</div>` +
           res.proposed_edits.map(e => {
             const b64 = btoa(unescape(encodeURIComponent(e.content)));
             const escWs = activeWorkspace.replace(/'/g, "\\'");
             const escRel = e.relative_path.replace(/'/g, "\\'");
             const diffHtml = e.diff_preview ? `<details style="margin-top:6px;"><summary class="meta" style="cursor:pointer;">Preview Diff</summary><pre class="code-box" style="margin-top:4px;">${escapeHtml(e.diff_preview)}</pre></details>` : '';
-            return `<div style="padding:8px;background:#080b10;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;"><div class="row" style="margin:0;"><code>${escapeHtml(e.relative_path)}</code><button class="btn-sm btn-primary" onclick="applyProposedEdit('${escWs}','${escRel}','${b64}')">Apply to Zone 1</button></div>${diffHtml}</div>`;
+            const actionBtn = res.applied_to_zone1
+              ? `<span class="badge IDLE">Applied</span>`
+              : `<button class="btn-sm btn-primary" onclick="applyProposedEdit('${escWs}','${escRel}','${b64}')">Apply to Zone 1</button>`;
+            return `<div style="padding:8px;background:#080b10;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;"><div class="row" style="margin:0;"><code>${escapeHtml(e.relative_path)}</code>${actionBtn}</div>${diffHtml}</div>`;
           }).join('') + `</div>`
         : '';
       const escBadge = res.escalated_to ? ` · <span class="badge POOL">Escalated → ${escapeHtml(res.escalated_to)}</span>` : '';
-      agentEl.querySelector('.msg-head').innerHTML = `<span>Autonomous Agent · ${escapeHtml(res.routed_node)}${escBadge}</span><span>${(res.steps || []).length} steps · Cleaned: ${res.sandbox_cleaned_up}</span>`;
-      agentEl.querySelector('.msg-body').innerHTML = `${renderMarkdown(res.summary)}${stepsHtml}${artifactsHtml}${editsHtml}`;
+      headEl.innerHTML = `<span>Autonomous Agent · ${escapeHtml(res.routed_node)}${escBadge}${appliedBadge}</span><span>${(res.steps || []).length} steps · Cleaned: ${res.sandbox_cleaned_up}</span>`;
+      bodyEl.innerHTML = `${renderMarkdown(res.summary)}${stepsHtml}${artifactsHtml}${editsHtml}`;
       const pB64 = btoa(unescape(encodeURIComponent(raw)));
       const rB64 = btoa(unescape(encodeURIComponent(res.summary || '')));
       agentEl.insertAdjacentHTML('beforeend',
-        `<div style="margin-top:8px;display:flex;justify-content:flex-end;">
+        `<div style="margin-top:8px;display:flex;justify-content:flex-end;gap:6px;">
+          ${res.checkpoint_id ? `<button class="btn-sm btn-ghost" onclick="undoCheckpoint('${escapeHtml(res.checkpoint_id)}')">Undo Checkpoint</button>` : ''}
           <button class="btn-sm btn-ghost" onclick="saveGoldenFromChat('${escapeHtml(res.routed_node)}','${pB64}','${rB64}')">Save Fix as Golden Example</button>
         </div>`
       );
+      if (res.applied_to_zone1) {
+        await loadWorkspaceInspector();
+        await refreshInspectorDiff();
+      }
       chatHistory.push({ role: 'user', content: raw }, { role: 'assistant', content: res.summary });
     } catch (e) {
-      agentEl.querySelector('.msg-body').innerHTML = `<span style="color:var(--red)">${escapeHtml(String(e))}</span>`;
+      bodyEl.innerHTML = `<span style="color:var(--red)">${escapeHtml(String(e))}</span>`;
     }
     log.scrollTop = log.scrollHeight;
     return;
@@ -1293,6 +1366,45 @@ async function deleteExample(id) {
   await fetch('/api/learn/examples/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: id }) });
   toast('Deleted example');
   await refresh();
+}
+
+async function undoCheckpoint(checkpointId) {
+  if (!confirm(`Restore Zone 1 files from checkpoint ${checkpointId}?`)) return;
+  const r = await fetch('/api/workspace/undo', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ checkpoint_id: checkpointId })
+  });
+  if (!r.ok) return toast('Undo failed: ' + await r.text(), 'err');
+  const d = await r.json();
+  toast(`Restored ${(d.restored_files || []).length} file(s) from checkpoint.`);
+  await loadWorkspaceInspector();
+  await refreshInspectorDiff();
+}
+
+async function trainQlora() {
+  const box = document.getElementById('qloraJobBox');
+  const r = await fetch('/api/learn/train-qlora', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({})
+  });
+  if (!r.ok) {
+    const err = await r.text();
+    toast(err, 'err');
+    if (box) {
+      box.style.display = 'block';
+      box.innerHTML = `<span class="meta" style="color:var(--red)">${escapeHtml(err)}</span>`;
+    }
+    return;
+  }
+  const d = await r.json();
+  toast(`Prepared QLoRA job ${d.job_id} (${d.examples_count} examples) for ${d.target_node}`);
+  if (box) {
+    box.style.display = 'block';
+    box.innerHTML = `<div class="meta" style="margin-bottom:6px;"><b>Job <code>${escapeHtml(d.job_id)}</code></b> · ${d.examples_count} examples · Target: <b>${escapeHtml(d.target_node)}</b></div>
+      <div class="copy-row"><code style="font-size:11px;word-break:break-all;">${escapeHtml(d.command)}</code></div>`;
+  }
 }
 
 async function clearLearnSessions() {

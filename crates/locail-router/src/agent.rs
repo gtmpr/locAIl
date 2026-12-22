@@ -22,6 +22,9 @@ pub struct AgentRunRequest {
     pub max_steps: usize,
     #[serde(default)]
     pub auto_escalate_frontier: bool,
+    /// "sandbox" (default) | "auto_apply_verified" | "direct"
+    #[serde(default = "default_permission_mode")]
+    pub permission_mode: String,
 }
 
 fn default_agent_model() -> String {
@@ -29,6 +32,9 @@ fn default_agent_model() -> String {
 }
 fn default_max_steps() -> usize {
     6
+}
+fn default_permission_mode() -> String {
+    "sandbox".to_string()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,6 +69,101 @@ pub struct AgentRunResult {
     pub artifacts: Vec<VisualArtifact>,
     pub sandbox_cleaned_up: bool,
     pub escalated_to: Option<String>,
+    pub permission_mode: String,
+    pub applied_to_zone1: bool,
+    pub checkpoint_id: Option<String>,
+}
+
+/// Checkpoint metadata stored in `<cache_root>/checkpoints/<checkpoint_id>/manifest.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointManifest {
+    pub checkpoint_id: String,
+    pub workspace: String,
+    pub files: Vec<CheckpointFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointFileEntry {
+    pub relative_path: String,
+    pub was_new: bool,
+    pub backup_name: Option<String>,
+}
+
+/// Backs up a file before direct/auto mutation so any agent turn can be undone in one click.
+pub fn backup_file_for_checkpoint(
+    zones: &StorageZones,
+    checkpoint_id: &str,
+    workspace: &Path,
+    rel: &str,
+) -> Result<()> {
+    let cp_dir = zones.cache_root.join("checkpoints").join(checkpoint_id);
+    std::fs::create_dir_all(&cp_dir)?;
+    let manifest_path = cp_dir.join("manifest.json");
+    let mut manifest: CheckpointManifest = std::fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|r| serde_json::from_str(&r).ok())
+        .unwrap_or(CheckpointManifest {
+            checkpoint_id: checkpoint_id.to_string(),
+            workspace: workspace.display().to_string(),
+            files: Vec::new(),
+        });
+
+    if manifest.files.iter().any(|f| f.relative_path == rel) {
+        return Ok(());
+    }
+
+    let orig = workspace.join(rel);
+    if orig.is_file() {
+        let backup_name = format!("f-{}.bak", manifest.files.len());
+        std::fs::copy(&orig, cp_dir.join(&backup_name))?;
+        manifest.files.push(CheckpointFileEntry {
+            relative_path: rel.to_string(),
+            was_new: false,
+            backup_name: Some(backup_name),
+        });
+    } else {
+        manifest.files.push(CheckpointFileEntry {
+            relative_path: rel.to_string(),
+            was_new: true,
+            backup_name: None,
+        });
+    }
+    std::fs::write(manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+    Ok(())
+}
+
+/// Restores all files touched by `checkpoint_id` (and removes files that were newly created).
+pub fn restore_checkpoint(zones: &StorageZones, checkpoint_id: &str) -> Result<Vec<String>> {
+    if checkpoint_id.contains("..") || checkpoint_id.contains('/') || checkpoint_id.contains('\\') {
+        anyhow::bail!("invalid checkpoint_id");
+    }
+    let cp_dir = zones.cache_root.join("checkpoints").join(checkpoint_id);
+    let manifest_path = cp_dir.join("manifest.json");
+    let raw = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("checkpoint '{}' not found", checkpoint_id))?;
+    let manifest: CheckpointManifest = serde_json::from_str(&raw)?;
+    let ws = PathBuf::from(&manifest.workspace);
+    let mut restored = Vec::new();
+
+    for entry in &manifest.files {
+        let target = ws.join(&entry.relative_path);
+        if entry.was_new {
+            if target.exists() {
+                let _ = std::fs::remove_file(&target);
+            }
+        } else if let Some(ref bak) = entry.backup_name {
+            let bak_path = cp_dir.join(bak);
+            if bak_path.is_file() {
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::copy(&bak_path, &target)?;
+            }
+        }
+        restored.push(entry.relative_path.clone());
+    }
+    let _ = std::fs::remove_dir_all(&cp_dir);
+    Ok(restored)
 }
 
 /// Runs a multi-step autonomous tool-calling agent loop inside an isolated Zone 3 sandbox.
@@ -76,6 +177,19 @@ pub async fn run_autonomous_agent(
     mcp_registry: &McpRegistry,
     http: &reqwest::Client,
     req: &AgentRunRequest,
+) -> Result<AgentRunResult> {
+    run_autonomous_agent_with_events(config, registry, zones, learning, mcp_registry, http, req, None).await
+}
+
+pub async fn run_autonomous_agent_with_events(
+    config: &MeshConfig,
+    registry: &PeerRegistry,
+    zones: &StorageZones,
+    learning: &LearningStore,
+    mcp_registry: &McpRegistry,
+    http: &reqwest::Client,
+    req: &AgentRunRequest,
+    event_tx: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
 ) -> Result<AgentRunResult> {
     let local_node = registry.local.read().await.clone();
     let requested_cli = local_node
@@ -162,25 +276,62 @@ pub async fn run_autonomous_agent(
         )
     };
 
-    let mut sandbox = EphemeralSandbox::create(zones, Some(&req.workspace), true)?;
-    let run_id = sandbox.run_id.clone();
+    let perm_mode = match req.permission_mode.as_str() {
+        "direct" | "auto_apply_verified" => req.permission_mode.clone(),
+        _ => "sandbox".to_string(),
+    };
+    let is_direct = perm_mode == "direct";
+
+    let mut sandbox_opt = if is_direct {
+        None
+    } else {
+        Some(EphemeralSandbox::create(zones, Some(&req.workspace), true)?)
+    };
+    let run_id = sandbox_opt
+        .as_ref()
+        .map(|s| s.run_id.clone())
+        .unwrap_or_else(|| format!("run-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+    let exec_root: PathBuf = sandbox_opt
+        .as_ref()
+        .map(|s| s.root.clone())
+        .unwrap_or_else(|| req.workspace.clone());
+    let checkpoint_id_candidate = format!("cp-{}", run_id);
+
+    if let Some(ref tx) = event_tx {
+        let _ = tx.send(json!({
+            "event": "start",
+            "run_id": run_id,
+            "routed_node": routed_name,
+            "permission_mode": perm_mode
+        }));
+    }
 
     // Snapshot existing images so we only harvest NEWLY created plots/screenshots
-    let pre_existing_images = collect_image_paths(&sandbox.root);
+    let pre_existing_images = collect_image_paths(&exec_root);
 
-    let mut system_prompt = r#"You are locAIl Autonomous Agent running inside an isolated Zone 3 sandbox clone of the user's project.
+    let mode_desc = if is_direct {
+        "You are operating DIRECTLY on the user's granted Zone 1 project (a checkpoint is saved before each edit for one-click undo)."
+    } else {
+        "You are running inside an isolated Zone 3 sandbox clone of the user's project."
+    };
+
+    let mut system_prompt = format!(
+        r#"You are locAIl Autonomous Agent. {}
 You must solve the user's goal step-by-step using ONE tool call per turn.
-Respond with ONLY ONE JSON object (no markdown fences, no <think> prose, and NEVER multiple JSON objects in one message) matching one of these tool calls:
-1. {"tool":"list_files","args":{}}
-2. {"tool":"read_file","args":{"path":"relative/path"}}
-3. {"tool":"write_file","args":{"path":"relative/path","content":"full file text"}}
-4. {"tool":"run_command","args":{"cmd":"shell command to run tests, python scripts, or playwright"}}
-5. {"tool":"open_browser","args":{"url":"https://example.com"}}
-6. {"tool":"fetch_url","args":{"url":"https://example.com"}}
-7. {"tool":"mcp_call","args":{"server":"server_id","tool":"tool_name","arguments":{}}}
-8. {"tool":"finish","args":{"summary":"concise summary of what was done and verified"}}
+Prefer native function/tool calls when available; otherwise respond with ONLY ONE JSON object (no markdown fences, no <think> prose, NEVER multiple JSON objects):
+1. {{"tool":"list_files","args":{{}}}}
+2. {{"tool":"read_file","args":{{"path":"relative/path"}}}}
+3. {{"tool":"edit_file","args":{{"path":"relative/path","target":"exact old text","replacement":"new text"}}}}
+4. {{"tool":"write_file","args":{{"path":"relative/path","content":"full file text"}}}}
+5. {{"tool":"run_command","args":{{"cmd":"shell command to run tests, python scripts, or playwright"}}}}
+6. {{"tool":"open_browser","args":{{"url":"https://example.com"}}}}
+7. {{"tool":"fetch_url","args":{{"url":"https://example.com"}}}}
+8. {{"tool":"mcp_call","args":{{"server":"server_id","tool":"tool_name","arguments":{{}}}}}}
+9. {{"tool":"finish","args":{{"summary":"concise summary of what was done and verified"}}}}
 
-Always verify edits with run_command when appropriate before calling finish."#.to_string();
+Prefer `edit_file` for surgical edits. Always verify edits with `run_command` when appropriate before calling `finish`."#,
+        mode_desc
+    );
 
     let mcp_servers = mcp_registry.list();
     let enabled_mcp: Vec<String> = mcp_servers
@@ -206,12 +357,17 @@ Always verify edits with run_command when appropriate before calling finish."#.t
     let mut steps = Vec::new();
     let mut modified_paths: Vec<String> = Vec::new();
     let mut final_summary = String::new();
+    let mut any_cmd_failed = false;
+    let mut created_checkpoint = false;
     let max_steps = req.max_steps.clamp(1, 12);
+    let tools_schema = build_agent_tools_schema();
 
     for step_idx in 1..=max_steps {
         let payload = json!({
             "model": resolved_model,
             "messages": messages,
+            "tools": tools_schema,
+            "tool_choice": "auto",
             "temperature": 0.1,
             "max_tokens": 2048,
             "stream": false
@@ -236,13 +392,17 @@ Always verify edits with run_command when appropriate before calling finish."#.t
             .trim()
             .to_string();
 
-        messages.push(json!({ "role": "assistant", "content": reply }));
-
-        let parsed = parse_tool_json(&reply);
+        // Prefer native OpenAI `tool_calls[0]` when present; fallback to JSON parsing
+        let parsed = parse_native_tool_call(&body).or_else(|| parse_tool_json(&reply));
         let Some((tool, args)) = parsed else {
             final_summary = reply;
             break;
         };
+
+        messages.push(json!({
+            "role": "assistant",
+            "content": if reply.is_empty() { json!({"tool": tool, "args": args}).to_string() } else { reply.clone() }
+        }));
 
         if tool == "finish" {
             final_summary = args
@@ -250,17 +410,33 @@ Always verify edits with run_command when appropriate before calling finish."#.t
                 .and_then(|v| v.as_str())
                 .unwrap_or("Completed.")
                 .to_string();
-            steps.push(AgentStepTrace {
+            let trace = AgentStepTrace {
                 step: step_idx,
                 tool,
                 args,
                 output_preview: final_summary.clone(),
-            });
+            };
+            if let Some(ref tx) = event_tx {
+                let _ = tx.send(json!({ "event": "step", "step": trace }));
+            }
+            steps.push(trace);
             break;
         }
 
+        // In direct mode, snapshot any target file BEFORE mutating Zone 1
+        if is_direct && (tool == "write_file" || tool == "edit_file") {
+            if let Some(rel) = args.get("path").and_then(|v| v.as_str()) {
+                let clean = rel.trim_start_matches('/');
+                if !clean.is_empty() && !clean.contains("..") {
+                    if backup_file_for_checkpoint(zones, &checkpoint_id_candidate, &req.workspace, clean).is_ok() {
+                        created_checkpoint = true;
+                    }
+                }
+            }
+        }
+
         let tool_output = execute_sandbox_tool(
-            &sandbox.root,
+            &exec_root,
             &tool,
             &args,
             &mut modified_paths,
@@ -268,18 +444,25 @@ Always verify edits with run_command when appropriate before calling finish."#.t
             mcp_registry,
         )
         .await;
+        if tool == "run_command" && tool_output.starts_with("exit_code=") && !tool_output.starts_with("exit_code=0") {
+            any_cmd_failed = true;
+        }
         let preview: String = tool_output.chars().take(1500).collect();
 
-        steps.push(AgentStepTrace {
+        let trace = AgentStepTrace {
             step: step_idx,
             tool: tool.clone(),
             args,
             output_preview: preview.clone(),
-        });
+        };
+        if let Some(ref tx) = event_tx {
+            let _ = tx.send(json!({ "event": "step", "step": trace }));
+        }
+        steps.push(trace);
 
         messages.push(json!({
             "role": "user",
-            "content": format!("Tool `{}` output:\n{}\n\nDecide next tool call JSON.", tool, preview)
+            "content": format!("Tool `{}` output:\n{}\n\nDecide next tool call.", tool, preview)
         }));
     }
 
@@ -287,25 +470,67 @@ Always verify edits with run_command when appropriate before calling finish."#.t
         final_summary = format!("Completed {} autonomous step(s).", steps.len());
     }
 
-    // Collect proposed edits from the sandbox before deleting it
+    // Collect proposed edits
     let mut proposed_edits = Vec::new();
-    for rel in modified_paths {
-        let p = sandbox.root.join(&rel);
+    for rel in &modified_paths {
+        let p = exec_root.join(rel);
         if let Ok(content) = tokio::fs::read_to_string(&p).await {
-            let orig_path = req.workspace.join(&rel);
-            let orig = tokio::fs::read_to_string(&orig_path).await.unwrap_or_default();
-            let diff_preview = build_compact_diff(&rel, &orig, &content);
+            let orig_path = if is_direct && created_checkpoint {
+                zones
+                    .cache_root
+                    .join("checkpoints")
+                    .join(&checkpoint_id_candidate)
+                    .join("manifest.json")
+            } else {
+                req.workspace.join(rel)
+            };
+            let orig = if is_direct {
+                String::new()
+            } else {
+                tokio::fs::read_to_string(&orig_path).await.unwrap_or_default()
+            };
+            let diff_preview = if is_direct {
+                format!("(Applied directly to Zone 1: {})", rel)
+            } else {
+                build_compact_diff(rel, &orig, &content)
+            };
             proposed_edits.push(ProposedEdit {
-                relative_path: rel,
+                relative_path: rel.clone(),
                 content,
                 diff_preview,
             });
         }
     }
 
+    let mut applied_to_zone1 = is_direct && !modified_paths.is_empty();
+    let mut checkpoint_id = if created_checkpoint {
+        Some(checkpoint_id_candidate.clone())
+    } else {
+        None
+    };
+
+    // In `auto_apply_verified`, apply Zone 3 edits to Zone 1 automatically ONLY if no command failed
+    if perm_mode == "auto_apply_verified" && !proposed_edits.is_empty() && !any_cmd_failed {
+        for edit in &proposed_edits {
+            let _ = backup_file_for_checkpoint(
+                zones,
+                &checkpoint_id_candidate,
+                &req.workspace,
+                &edit.relative_path,
+            );
+            let dest = req.workspace.join(&edit.relative_path);
+            if let Some(parent) = dest.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            let _ = tokio::fs::write(&dest, &edit.content).await;
+        }
+        applied_to_zone1 = true;
+        checkpoint_id = Some(checkpoint_id_candidate.clone());
+    }
+
     // Harvest any newly generated visual artifacts (Playwright screenshots, matplotlib plots)
-    let artifacts = harvest_visual_artifacts(zones, &run_id, &sandbox.root, &pre_existing_images);
-    let cleaned_up = sandbox.cleanup_now();
+    let artifacts = harvest_visual_artifacts(zones, &run_id, &exec_root, &pre_existing_images);
+    let cleaned_up = sandbox_opt.as_mut().map(|s| s.cleanup_now()).unwrap_or(true);
 
     // If local GPU model made zero edits and caller enabled frontier auto-escalation,
     // retry cleanly inside a fresh Zone 3 sandbox using the best local frontier CLI.
@@ -345,6 +570,9 @@ Always verify edits with run_command when appropriate before calling finish."#.t
         artifacts,
         sandbox_cleaned_up: cleaned_up,
         escalated_to: None,
+        permission_mode: perm_mode,
+        applied_to_zone1,
+        checkpoint_id,
     })
 }
 
@@ -408,6 +636,9 @@ async fn run_frontier_cli_agent(
         artifacts,
         sandbox_cleaned_up: cleaned_up,
         escalated_to,
+        permission_mode: req.permission_mode.clone(),
+        applied_to_zone1: false,
+        checkpoint_id: None,
     })
 }
 
@@ -491,6 +722,35 @@ async fn execute_sandbox_tool(
             match tokio::fs::read_to_string(root.join(rel)).await {
                 Ok(c) => c.chars().take(12000).collect(),
                 Err(e) => format!("Error reading {}: {}", rel, e),
+            }
+        }
+        "edit_file" => {
+            let rel = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim_start_matches('/');
+            let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            let replacement = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+            if rel.is_empty() || rel.contains("..") || target.is_empty() {
+                return "Error: edit_file requires non-empty path and target".into();
+            }
+            let dest = root.join(rel);
+            let Ok(existing) = tokio::fs::read_to_string(&dest).await else {
+                return format!("Error reading {} for edit_file", rel);
+            };
+            if !existing.contains(target) {
+                return format!("Error: target snippet not found in {}", rel);
+            }
+            let updated = existing.replacen(target, replacement, 1);
+            match tokio::fs::write(&dest, &updated).await {
+                Ok(_) => {
+                    if !modified_paths.iter().any(|p| p == rel) {
+                        modified_paths.push(rel.to_string());
+                    }
+                    format!("Applied surgical edit to {}.", rel)
+                }
+                Err(e) => format!("Error writing {}: {}", rel, e),
             }
         }
         "write_file" => {
@@ -596,6 +856,31 @@ async fn execute_sandbox_tool(
         }
         other => format!("Unknown tool: {}", other),
     }
+}
+
+fn build_agent_tools_schema() -> Value {
+    json!([
+        { "type": "function", "function": { "name": "list_files", "description": "List files in the project workspace", "parameters": { "type": "object", "properties": {} } } },
+        { "type": "function", "function": { "name": "read_file", "description": "Read a file from the workspace", "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] } } },
+        { "type": "function", "function": { "name": "edit_file", "description": "Surgical search/replace edit in a file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "target": { "type": "string" }, "replacement": { "type": "string" } }, "required": ["path", "target", "replacement"] } } },
+        { "type": "function", "function": { "name": "write_file", "description": "Write or overwrite a file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } }, "required": ["path", "content"] } } },
+        { "type": "function", "function": { "name": "run_command", "description": "Run a shell command inside the workspace", "parameters": { "type": "object", "properties": { "cmd": { "type": "string" } }, "required": ["cmd"] } } },
+        { "type": "function", "function": { "name": "open_browser", "description": "Open a URL in the default OS browser", "parameters": { "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"] } } },
+        { "type": "function", "function": { "name": "fetch_url", "description": "Fetch a web page as plain text", "parameters": { "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"] } } },
+        { "type": "function", "function": { "name": "mcp_call", "description": "Invoke a tool on a configured external MCP server", "parameters": { "type": "object", "properties": { "server": { "type": "string" }, "tool": { "type": "string" }, "arguments": { "type": "object" } }, "required": ["server", "tool"] } } },
+        { "type": "function", "function": { "name": "finish", "description": "Finish the task with a concise summary", "parameters": { "type": "object", "properties": { "summary": { "type": "string" } }, "required": ["summary"] } } }
+    ])
+}
+
+pub fn parse_native_tool_call(body: &Value) -> Option<(String, Value)> {
+    let tc = body.pointer("/choices/0/message/tool_calls/0")?;
+    let name = tc.pointer("/function/name")?.as_str()?.to_string();
+    let args_val = tc.pointer("/function/arguments")?;
+    let args = match args_val {
+        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+        other => other.clone(),
+    };
+    Some((name, args))
 }
 
 pub fn parse_tool_json(raw: &str) -> Option<(String, Value)> {
@@ -765,5 +1050,47 @@ mod tests {
         let html = "<html><body><h1>Hello</h1><p>World &amp; AI</p></body></html>";
         let plain = strip_html_tags(html);
         assert_eq!(plain, "Hello World &amp; AI");
+    }
+
+    #[test]
+    fn parses_native_openai_tool_call_and_restores_checkpoint() {
+        let body = json!({
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": "{\"path\":\"a.py\",\"target\":\"1\",\"replacement\":\"2\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let (tool, args) = parse_native_tool_call(&body).unwrap();
+        assert_eq!(tool, "edit_file");
+        assert_eq!(args["path"], "a.py");
+
+        let tmp = std::env::temp_dir().join(format!("locail-cp-{}", uuid::Uuid::new_v4()));
+        let ws = tmp.join("ws");
+        let zones = StorageZones {
+            cache_root: tmp.join("cache"),
+            sandboxes_dir: tmp.join("runs"),
+            traces_dir: tmp.join("traces"),
+            models_dir: tmp.join("models"),
+        };
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.py"), "x = 1\n").unwrap();
+
+        backup_file_for_checkpoint(&zones, "cp-test", &ws, "a.py").unwrap();
+        backup_file_for_checkpoint(&zones, "cp-test", &ws, "new.py").unwrap();
+        std::fs::write(ws.join("a.py"), "x = 999\n").unwrap();
+        std::fs::write(ws.join("new.py"), "temp\n").unwrap();
+
+        let restored = restore_checkpoint(&zones, "cp-test").unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(std::fs::read_to_string(ws.join("a.py")).unwrap(), "x = 1\n");
+        assert!(!ws.join("new.py").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

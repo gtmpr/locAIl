@@ -5,7 +5,9 @@ pub mod learning;
 pub mod mcp_client;
 pub mod supervisor;
 
-use agent::{run_autonomous_agent, AgentRunRequest};
+use agent::{
+    restore_checkpoint, run_autonomous_agent, run_autonomous_agent_with_events, AgentRunRequest,
+};
 use learning::{
     build_coach_llm_prompt, parse_coach_json, LearningStore, ProposedExample, ProposedSkill,
     SessionTurn,
@@ -72,6 +74,26 @@ fn default_analyzer() -> String {
 #[derive(Debug, Deserialize)]
 pub struct DeleteKeyRequest {
     pub key: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UndoCheckpointRequest {
+    pub checkpoint_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TrainQloraRequest {
+    #[serde(default = "default_qlora_base")]
+    pub base_model: String,
+    #[serde(default = "default_qlora_out")]
+    pub output_name: String,
+}
+
+fn default_qlora_base() -> String {
+    "unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit".to_string()
+}
+fn default_qlora_out() -> String {
+    "locail-distilled-lora".to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -252,6 +274,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/api/shutdown", post(post_shutdown))
         .route("/api/agent/run", post(post_agent_run))
+        .route("/api/agent/run-stream", post(post_agent_run_stream))
+        .route("/api/workspace/undo", post(post_workspace_undo))
+        .route("/api/learn/train-qlora", post(post_learn_train_qlora))
         .route("/api/artifacts/:run_id/:filename", get(get_artifact_file))
         .route("/api/learn/state", get(get_learn_state))
         .route("/api/learn/record", post(post_learn_record))
@@ -552,6 +577,145 @@ async fn post_agent_run(
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+}
+
+async fn post_agent_run_stream(
+    State(state): State<AppState>,
+    Json(req): Json<AgentRunRequest>,
+) -> Result<Response, (StatusCode, String)> {
+    {
+        let allowed = state.allowed_folders.read().await;
+        if !allowed.iter().any(|p| p == &req.workspace) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Workspace must be in Granted Zone 1 Folders before running Autonomous Agent".into(),
+            ));
+        }
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        let tx_done = tx.clone();
+        match run_autonomous_agent_with_events(
+            &state_bg.config,
+            &state_bg.registry,
+            &state_bg.zones,
+            &state_bg.learning,
+            &state_bg.mcp_registry,
+            &state_bg.http,
+            &req,
+            Some(tx),
+        )
+        .await
+        {
+            Ok(res) => {
+                let _ = tx_done.send(json!({ "event": "done", "result": res }));
+            }
+            Err(e) => {
+                let _ = tx_done.send(json!({ "event": "error", "error": e.to_string() }));
+            }
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|val| {
+            let chunk = format!("data: {}\n\n", val);
+            (Ok::<_, std::convert::Infallible>(bytes::Bytes::from(chunk)), rx)
+        })
+    });
+
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "text/event-stream")
+        .header("Cache-Control", "no-cache")
+        .body(Body::from_stream(stream))
+        .unwrap())
+}
+
+async fn post_workspace_undo(
+    State(state): State<AppState>,
+    Json(req): Json<UndoCheckpointRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let restored = restore_checkpoint(&state.zones, &req.checkpoint_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "restored_files": restored })))
+}
+
+async fn post_learn_train_qlora(
+    State(state): State<AppState>,
+    Json(req): Json<TrainQloraRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let examples = state.learning.list_examples();
+    if examples.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "No Golden Examples saved yet. Save verified examples in Chat/Agent first.".into(),
+        ));
+    }
+
+    let jsonl = state.learning.export_qlora_jsonl();
+    let job_id = format!("qlora-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let train_dir = state.zones.sandboxes_dir.join(&job_id);
+    std::fs::create_dir_all(&train_dir)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let data_path = train_dir.join("examples.jsonl");
+    let script_path = train_dir.join("train_qlora.py");
+    let out_dir = state.zones.models_dir.join(&req.output_name);
+
+    std::fs::write(&data_path, jsonl)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let py_script = format!(
+        r#"# Generated by locAIl Tier 2 QLoRA Dispatcher ({job_id})
+import json, pathlib
+from datasets import Dataset
+from unsloth import FastLanguageModel
+from trl import SFTTrainer
+from transformers import TrainingArguments
+
+rows = [json.loads(l) for l in pathlib.Path("examples.jsonl").read_text().splitlines() if l.strip()]
+texts = ["".join(f"<|{{m['role']}}|>\n{{m['content']}}\n" for m in r["messages"]) for r in rows]
+ds = Dataset.from_dict({{"text": texts}})
+
+model, tokenizer = FastLanguageModel.from_pretrained(model_name="{base}", max_seq_length=2048, load_in_4bit=True)
+model = FastLanguageModel.get_peft_model(model, r=16, lora_alpha=16, target_modules=["q_proj","k_proj","v_proj","o_proj"])
+trainer = SFTTrainer(
+    model=model,
+    tokenizer=tokenizer,
+    train_dataset=ds,
+    dataset_text_field="text",
+    max_seq_length=2048,
+    args=TrainingArguments(per_device_train_batch_size=2, max_steps=60, output_dir="out", logging_steps=10),
+)
+trainer.train()
+model.save_pretrained_gguf("{out}", tokenizer, quantization_method="q4_k_m")
+print("SAVED_LORA_TO={out}")
+"#,
+        job_id = job_id,
+        base = req.base_model,
+        out = out_dir.display().to_string().replace('\\', "\\\\")
+    );
+    std::fs::write(&script_path, py_script)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let target_node = state
+        .registry
+        .best_idle_compute_node()
+        .await
+        .map(|n| n.name)
+        .unwrap_or_else(|| state.config.resolved_node_name());
+
+    Ok(Json(json!({
+        "ok": true,
+        "job_id": job_id,
+        "examples_count": examples.len(),
+        "target_node": target_node,
+        "script_path": script_path.display().to_string(),
+        "data_path": data_path.display().to_string(),
+        "output_dir": out_dir.display().to_string(),
+        "command": format!("cd \"{}\" && uv run --with unsloth --with trl --with datasets python train_qlora.py", train_dir.display())
+    })))
 }
 
 async fn get_learn_state(State(state): State<AppState>) -> Json<Value> {
