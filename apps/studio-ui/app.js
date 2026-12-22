@@ -406,20 +406,21 @@ async function tryNativePickerFallback() {
 
 async function refresh() {
   try {
-    const [peersRes, gcRes, llmRes, foldersRes, tracesRes, modelsRes, dlRes, engRes, learnRes, agentsRes] = await Promise.all([
+    const [peersRes, gcRes, llmRes, foldersRes, tracesRes, modelsRes, dlRes, engRes, learnRes, agentsRes, mcpRes] = await Promise.all([
       fetch('/api/peers'), fetch('/api/gc'), fetch('/api/llm/status'),
       fetch('/api/folders'), fetch('/api/traces'), fetch('/api/peers/models'),
-      fetch('/api/hf/downloads'), fetch('/api/engine/status'), fetch('/api/learn/state'), fetch('/api/agents')
+      fetch('/api/hf/downloads'), fetch('/api/engine/status'), fetch('/api/learn/state'), fetch('/api/agents'), fetch('/api/mcp/servers')
     ]);
-    const [peers, gc, llm, foldersData, tracesData, modelsData, dlData, eng, learnData, agentsData] = await Promise.all([
+    const [peers, gc, llm, foldersData, tracesData, modelsData, dlData, eng, learnData, agentsData, mcpData] = await Promise.all([
       peersRes.json(), gcRes.json(), llmRes.json(), foldersRes.json(),
-      tracesRes.json(), modelsRes.json(), dlRes.json(), engRes.json(), learnRes.json(), agentsRes.json()
+      tracesRes.json(), modelsRes.json(), dlRes.json(), engRes.json(), learnRes.json(), agentsRes.json(), mcpRes.json()
     ]);
     latestPeers = peers;
     populateDynamicBackends(agentsData);
     populateHfTargetNodes(peers);
     updateChatReadiness();
     renderLearnState(learnData);
+    renderMcpServers(mcpData);
 
     const idleCount = peers.filter(n => n.status === 'IDLE').length;
     const busyCount = peers.filter(n => n.status === 'BUSY').length;
@@ -810,6 +811,29 @@ async function sendMessage() {
       let thinking = '';
       let tokenChunks = 0;
       let buf = '';
+
+      // Create persistent DOM nodes once so clicking <details> "Reasoning..." stays open while streaming!
+      bodyEl.innerHTML = '';
+      const thinkDetails = document.createElement('details');
+      thinkDetails.style.marginBottom = '8px';
+      thinkDetails.style.display = 'none';
+      const thinkSummary = document.createElement('summary');
+      thinkSummary.className = 'meta';
+      thinkSummary.style.cursor = 'pointer';
+      thinkSummary.textContent = 'Reasoning...';
+      const thinkPre = document.createElement('pre');
+      thinkPre.className = 'code-box';
+      thinkPre.style.marginTop = '4px';
+      thinkPre.style.maxHeight = '260px';
+      thinkDetails.appendChild(thinkSummary);
+      thinkDetails.appendChild(thinkPre);
+
+      const answerDiv = document.createElement('div');
+      answerDiv.innerHTML = '<span class="meta">Thinking...</span>';
+
+      bodyEl.appendChild(thinkDetails);
+      bodyEl.appendChild(answerDiv);
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -824,19 +848,33 @@ async function sendMessage() {
             const parsed = JSON.parse(data);
             const rDelta = parsed.choices?.[0]?.delta?.reasoning_content || '';
             const delta = parsed.choices?.[0]?.delta?.content || '';
-            if (rDelta) { thinking += rDelta; tokenChunks++; }
-            if (delta) { full += delta; tokenChunks++; }
+            if (rDelta) {
+              thinking += rDelta;
+              tokenChunks++;
+              thinkDetails.style.display = 'block';
+              thinkPre.textContent = thinking;
+              thinkSummary.textContent = full
+                ? `Reasoning (${thinking.length} chars)`
+                : `Reasoning (${thinking.length} chars)...`;
+            }
+            if (delta) {
+              full += delta;
+              tokenChunks++;
+              answerDiv.innerHTML = renderMarkdown(full);
+            }
             if (rDelta || delta) {
-              const thinkHtml = thinking
-                ? `<details style="margin-bottom:8px;"><summary class="meta" style="cursor:pointer;">Reasoning...</summary><pre class="code-box" style="margin-top:4px;">${escapeHtml(thinking)}</pre></details>`
-                : '';
-              bodyEl.innerHTML = thinkHtml + (full ? renderMarkdown(full) : '<span class="meta">Thinking...</span>');
               const elapsed = Math.max(0.1, (performance.now() - t0) / 1000);
               metaEl.textContent = `Node: ${routedNode} · ${(tokenChunks / elapsed).toFixed(1)} tok/s`;
               log.scrollTop = log.scrollHeight;
             }
           } catch {}
         }
+      }
+      if (!full && thinking) {
+        answerDiv.innerHTML = '<span class="meta">(Stopped during reasoning — click Reasoning above to inspect.)</span>';
+      }
+      if (thinking) {
+        thinkSummary.textContent = `Reasoning (${thinking.length} chars)`;
       }
       finalAssistantText = full || thinking;
       const totalSecs = Math.max(0.1, (performance.now() - t0) / 1000);
@@ -848,9 +886,13 @@ async function sendMessage() {
       chatHistory.push({ role: 'assistant', content: full });
     } else {
       const data = await resp.json();
-      const text = data.choices?.[0]?.message?.content || JSON.stringify(data, null, 2);
-      finalAssistantText = text;
-      bodyEl.innerHTML = renderMarkdown(text);
+      const text = data.choices?.[0]?.message?.content || '';
+      const rText = data.choices?.[0]?.message?.reasoning_content || '';
+      finalAssistantText = text || rText || JSON.stringify(data, null, 2);
+      const thinkHtml = rText
+        ? `<details style="margin-bottom:8px;"><summary class="meta" style="cursor:pointer;">Reasoning (${rText.length} chars)</summary><pre class="code-box" style="margin-top:4px;max-height:260px;">${escapeHtml(rText)}</pre></details>`
+        : '';
+      bodyEl.innerHTML = thinkHtml + (text ? renderMarkdown(text) : (rText ? '<span class="meta">(See Reasoning above)</span>' : renderMarkdown(finalAssistantText)));
       const tps = data.timings?.predicted_per_second
         ? ` · ${data.timings.predicted_per_second.toFixed(1)} tok/s`
         : '';
@@ -1258,6 +1300,73 @@ async function clearLearnSessions() {
   await fetch('/api/learn/clear-sessions', { method: 'POST' });
   toast('Cleared local session history.');
   await refresh();
+}
+
+function renderMcpServers(data) {
+  const box = document.getElementById('mcpServersList');
+  if (!box) return;
+  const servers = (data && data.servers) || [];
+  if (!servers.length) {
+    box.innerHTML = 'No external MCP servers configured yet.';
+    return;
+  }
+  box.innerHTML = servers.map(s => {
+    const escId = s.id.replace(/'/g, "\\'");
+    const cmdStr = [s.command, ...(s.args || [])].join(' ');
+    return `<div class="row" style="padding:8px;background:#080b10;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;">
+      <div>
+        <b>${escapeHtml(s.name)}</b> <code style="margin-left:4px;">${escapeHtml(s.id)}</code>
+        <div class="meta" style="font-family:var(--mono)">${escapeHtml(cmdStr)}</div>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button class="btn-sm" onclick="probeMcpServer('${escId}')">Test / Tools</button>
+        <button class="btn-sm btn-ghost" onclick="removeMcpServer('${escId}')">✕</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function addMcpServer() {
+  const name = (document.getElementById('mcpSrvName')?.value || '').trim();
+  const command = (document.getElementById('mcpSrvCmd')?.value || '').trim();
+  const argsRaw = (document.getElementById('mcpSrvArgs')?.value || '').trim();
+  if (!name || !command) return toast('Enter MCP server name and command.', 'err');
+  const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  const args = argsRaw ? argsRaw.split(/\s+/).filter(Boolean) : [];
+  const r = await fetch('/api/mcp/servers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, name, command, args, env: {}, enabled: true })
+  });
+  if (!r.ok) return toast('Failed adding MCP server: ' + await r.text(), 'err');
+  document.getElementById('mcpSrvName').value = '';
+  document.getElementById('mcpSrvCmd').value = '';
+  document.getElementById('mcpSrvArgs').value = '';
+  toast('Added MCP server: ' + name);
+  await refresh();
+}
+
+async function removeMcpServer(id) {
+  await fetch('/api/mcp/servers/remove', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key: id })
+  });
+  toast('Removed MCP server: ' + id);
+  await refresh();
+}
+
+async function probeMcpServer(id) {
+  toast('Probing MCP server ' + id + '...');
+  const r = await fetch('/api/mcp/servers/probe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key: id })
+  });
+  if (!r.ok) return toast('MCP probe failed: ' + await r.text(), 'err');
+  const d = await r.json();
+  const names = (d.tools || []).map(t => t.name).join(', ');
+  toast(`${id} ready (${(d.tools || []).length} tools): ${names.slice(0, 120)}`);
 }
 
 refresh();

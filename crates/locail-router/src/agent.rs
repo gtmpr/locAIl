@@ -1,5 +1,6 @@
 use crate::learning::{strip_think_blocks, LearningStore};
-use locail_core::{MeshConfig, StorageZones};
+use crate::mcp_client::{call_mcp_tool, McpRegistry};
+use locail_core::{MeshConfig, NodeStatus, StorageZones};
 use locail_sandbox::EphemeralSandbox;
 use locail_telemetry::PeerRegistry;
 use anyhow::{Context, Result};
@@ -72,6 +73,7 @@ pub async fn run_autonomous_agent(
     registry: &PeerRegistry,
     zones: &StorageZones,
     learning: &LearningStore,
+    mcp_registry: &McpRegistry,
     http: &reqwest::Client,
     req: &AgentRunRequest,
 ) -> Result<AgentRunResult> {
@@ -97,34 +99,68 @@ pub async fn run_autonomous_agent(
         return run_frontier_cli_agent(zones, &cli.id, &cli.binary_or_path, req, None).await;
     }
 
-    let target_node = registry
-        .best_idle_llm_node(Some(&req.model))
-        .await
-        .or(registry.best_idle_llm_node(None).await);
-
-    let Some(target_node) = target_node else {
-        if req.auto_escalate_frontier {
-            if let Some(cli) = fallback_cli {
-                return run_frontier_cli_agent(
-                    zones,
-                    &cli.id,
-                    &cli.binary_or_path,
-                    req,
-                    Some(cli.id.clone()),
-                )
-                .await;
+    // Check if the user selected a live runtime model (e.g. `unsloth::...`, `lmstudio::...`, `ollama::...`)
+    let (explicit_server_id, target_model_id) = match req.model.split_once("::") {
+        Some((sid, mid)) => (Some(sid.to_string()), mid.to_string()),
+        None => (None, req.model.clone()),
+    };
+    let mut live_runtime_target: Option<(String, String, String)> = None;
+    let ranked_nodes = registry.all_nodes_ranked().await;
+    'outer: for node in &ranked_nodes {
+        if node.status == NodeStatus::Offline {
+            continue;
+        }
+        for srv in &node.discovered_servers {
+            let id_ok = explicit_server_id
+                .as_deref()
+                .map(|sid| sid == srv.id)
+                .unwrap_or(false);
+            if id_ok && srv.models.iter().any(|m| m == &target_model_id) {
+                live_runtime_target = Some((
+                    format!("{} ({})", node.name, srv.label),
+                    format!("{}/v1/chat/completions", srv.endpoint.trim_end_matches('/')),
+                    target_model_id.clone(),
+                ));
+                break 'outer;
             }
         }
-        anyhow::bail!("No IDLE local LLM node is reachable. Start a local model in Model Hub first.");
-    };
+    }
 
-    let llm_base = target_node
-        .llm_endpoint
-        .as_deref()
-        .unwrap_or("http://127.0.0.1:8080")
-        .trim_end_matches('/');
-    let llm_url = format!("{}/v1/chat/completions", llm_base);
-    let resolved_model = config.resolve_model_alias(&req.model);
+    let (routed_name, llm_url, resolved_model) = if let Some(rt) = live_runtime_target {
+        rt
+    } else {
+        let target_node = registry
+            .best_idle_llm_node(Some(&req.model))
+            .await
+            .or(registry.best_idle_llm_node(None).await);
+
+        let Some(target_node) = target_node else {
+            if req.auto_escalate_frontier {
+                if let Some(cli) = fallback_cli {
+                    return run_frontier_cli_agent(
+                        zones,
+                        &cli.id,
+                        &cli.binary_or_path,
+                        req,
+                        Some(cli.id.clone()),
+                    )
+                    .await;
+                }
+            }
+            anyhow::bail!("No IDLE local LLM node is reachable. Start a local model in Model Hub first.");
+        };
+
+        let llm_base = target_node
+            .llm_endpoint
+            .as_deref()
+            .unwrap_or("http://127.0.0.1:8080")
+            .trim_end_matches('/');
+        (
+            target_node.name,
+            format!("{}/v1/chat/completions", llm_base),
+            config.resolve_model_alias(&req.model),
+        )
+    };
 
     let mut sandbox = EphemeralSandbox::create(zones, Some(&req.workspace), true)?;
     let run_id = sandbox.run_id.clone();
@@ -139,9 +175,23 @@ Respond with ONLY ONE JSON object (no markdown fences, no <think> prose, and NEV
 2. {"tool":"read_file","args":{"path":"relative/path"}}
 3. {"tool":"write_file","args":{"path":"relative/path","content":"full file text"}}
 4. {"tool":"run_command","args":{"cmd":"shell command to run tests, python scripts, or playwright"}}
-5. {"tool":"finish","args":{"summary":"concise summary of what was done and verified"}}
+5. {"tool":"open_browser","args":{"url":"https://example.com"}}
+6. {"tool":"fetch_url","args":{"url":"https://example.com"}}
+7. {"tool":"mcp_call","args":{"server":"server_id","tool":"tool_name","arguments":{}}}
+8. {"tool":"finish","args":{"summary":"concise summary of what was done and verified"}}
 
 Always verify edits with run_command when appropriate before calling finish."#.to_string();
+
+    let mcp_servers = mcp_registry.list();
+    let enabled_mcp: Vec<String> = mcp_servers
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| format!("- `{}` ({})", s.id, s.name))
+        .collect();
+    if !enabled_mcp.is_empty() {
+        system_prompt.push_str("\n\nConfigured MCP servers available via `mcp_call`:\n");
+        system_prompt.push_str(&enabled_mcp.join("\n"));
+    }
 
     if let Some((distilled, _, _)) = learning.build_distilled_system_prompt(&req.goal) {
         system_prompt.push_str("\n\n");
@@ -209,7 +259,15 @@ Always verify edits with run_command when appropriate before calling finish."#.t
             break;
         }
 
-        let tool_output = execute_sandbox_tool(&sandbox.root, &tool, &args, &mut modified_paths).await;
+        let tool_output = execute_sandbox_tool(
+            &sandbox.root,
+            &tool,
+            &args,
+            &mut modified_paths,
+            http,
+            mcp_registry,
+        )
+        .await;
         let preview: String = tool_output.chars().take(1500).collect();
 
         steps.push(AgentStepTrace {
@@ -255,7 +313,7 @@ Always verify edits with run_command when appropriate before calling finish."#.t
         if let Some(cli) = fallback_cli {
             info!(
                 "Local agent {} produced 0 edits on {}; auto-escalating to frontier CLI '{}'",
-                run_id, target_node.name, cli.id
+                run_id, routed_name, cli.id
             );
             return run_frontier_cli_agent(
                 zones,
@@ -271,7 +329,7 @@ Always verify edits with run_command when appropriate before calling finish."#.t
     info!(
         "Autonomous agent {} finished on {} (steps={}, edits={}, artifacts={}, cleaned={})",
         run_id,
-        target_node.name,
+        routed_name,
         steps.len(),
         proposed_edits.len(),
         artifacts.len(),
@@ -280,7 +338,7 @@ Always verify edits with run_command when appropriate before calling finish."#.t
 
     Ok(AgentRunResult {
         run_id,
-        routed_node: target_node.name,
+        routed_node: routed_name,
         summary: final_summary,
         steps,
         proposed_edits,
@@ -405,6 +463,8 @@ async fn execute_sandbox_tool(
     tool: &str,
     args: &Value,
     modified_paths: &mut Vec<String>,
+    http: &reqwest::Client,
+    mcp_registry: &McpRegistry,
 ) -> String {
     match tool {
         "list_files" => {
@@ -481,6 +541,57 @@ async fn execute_sandbox_tool(
                 }
                 Ok(Err(e)) => format!("Command spawn error: {}", e),
                 Err(_) => "Command timed out after 120s".into(),
+            }
+        }
+        "open_browser" => {
+            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return "Error: open_browser URL must start with http:// or https://".into();
+            }
+            #[cfg(target_os = "macos")]
+            let res = Command::new("open").arg(url).spawn();
+            #[cfg(target_os = "windows")]
+            let res = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+            #[cfg(target_os = "linux")]
+            let res = Command::new("xdg-open").arg(url).spawn();
+            match res {
+                Ok(_) => format!("Opened {} in the default browser.", url),
+                Err(e) => format!("Failed opening browser for {}: {}", url, e),
+            }
+        }
+        "fetch_url" => {
+            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return "Error: fetch_url URL must start with http:// or https://".into();
+            }
+            match http
+                .get(url)
+                .timeout(std::time::Duration::from_secs(15))
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let raw = resp.text().await.unwrap_or_default();
+                    let text = strip_html_tags(&raw);
+                    format!("HTTP {}\n{}", status, text.chars().take(6000).collect::<String>())
+                }
+                Err(e) => format!("Failed fetching {}: {}", url, e),
+            }
+        }
+        "mcp_call" => {
+            let server_id = args.get("server").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let tool_name = args.get("tool").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let tool_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let Some(server) = mcp_registry.get(server_id) else {
+                return format!(
+                    "Error: MCP server '{}' not found or disabled. Configure it under Folders & Connect -> Connected MCP Servers.",
+                    server_id
+                );
+            };
+            match call_mcp_tool(&server, tool_name, tool_args).await {
+                Ok(out) => out,
+                Err(e) => format!("MCP call failed ({}::{}): {}", server_id, tool_name, e),
             }
         }
         other => format!("Unknown tool: {}", other),
@@ -585,6 +696,23 @@ fn harvest_visual_artifacts(
     harvested
 }
 
+pub fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,5 +758,12 @@ mod tests {
         assert_eq!(edits[1].relative_path, "b.py");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn strips_html_tags_for_fetch_url() {
+        let html = "<html><body><h1>Hello</h1><p>World &amp; AI</p></body></html>";
+        let plain = strip_html_tags(html);
+        assert_eq!(plain, "Hello World &amp; AI");
     }
 }

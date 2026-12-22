@@ -16,7 +16,7 @@
         </div>
         <div>
           <div class="brand-name">locAIl Studio</div>
-          <div class="brand-sub" id="appVersion">v0.12.2 · MIT</div>
+          <div class="brand-sub" id="appVersion">v0.13.0 · MIT</div>
         </div>
       </div>
 
@@ -401,6 +401,21 @@
             <div class="meta" style="margin-bottom:6px;">Claude Desktop macOS: <code>~/Library/Application Support/Claude/claude_desktop_config.json</code></div>
             <pre id="mcpJsonSnippet" class="code-box"></pre>
             <button class="btn-sm" style="margin-top:8px;" onclick="copyEl('mcpJsonSnippet')">Copy JSON</button>
+
+            <div class="divider"></div>
+            <div class="panel-title">Connected MCP Servers (Agent Tools for <code>mcp_call</code>)</div>
+            <p class="meta" style="margin-bottom:8px;">Connect external stdio MCP servers (e.g. Playwright, GitHub, filesystem) so locAIl's Autonomous Agent can open browsers &amp; invoke tools.</p>
+            <div id="mcpServersList" class="meta" style="margin-bottom:10px;">No external MCP servers configured yet.</div>
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <div style="display:flex;gap:6px;">
+                <input id="mcpSrvName" placeholder="Name (e.g. Playwright)" style="flex:1;" />
+                <input id="mcpSrvCmd" placeholder="Command (e.g. npx)" style="flex:1;" />
+              </div>
+              <div class="search-row">
+                <input id="mcpSrvArgs" placeholder="Args space-separated (e.g. -y @playwright/mcp)" onkeydown="if(event.key==='Enter')addMcpServer()" />
+                <button class="btn-primary btn-sm" onclick="addMcpServer()">+ Add MCP</button>
+              </div>
+            </div>
           </div>
         </div>
       </section>

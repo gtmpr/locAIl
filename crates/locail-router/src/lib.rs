@@ -2,6 +2,7 @@ pub mod agent;
 pub mod downloads;
 pub mod engine;
 pub mod learning;
+pub mod mcp_client;
 pub mod supervisor;
 
 use agent::{run_autonomous_agent, AgentRunRequest};
@@ -28,6 +29,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use downloads::{search_hf_hardware_aware, DownloadManager, HardwareSearchProfile};
 use engine::EngineManager;
+use mcp_client::{list_mcp_tools, McpRegistry, McpServerConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -52,6 +54,7 @@ pub struct AppState {
     pub downloads: DownloadManager,
     pub engine: EngineManager,
     pub learning: LearningStore,
+    pub mcp_registry: McpRegistry,
     pub allowed_folders: Arc<RwLock<Vec<PathBuf>>>,
     pub http: reqwest::Client,
 }
@@ -294,6 +297,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hf/download-repo", post(post_hf_download_repo))
         .route("/api/hf/downloads", get(get_hf_downloads))
         .route("/api/models/external", get(get_external_models))
+        .route("/api/mcp/servers", get(get_mcp_servers).post(post_mcp_server))
+        .route("/api/mcp/servers/remove", post(post_mcp_server_remove))
+        .route("/api/mcp/servers/probe", post(post_mcp_server_probe))
         .route("/api/delegate/claude", post(post_delegate_claude))
         .route("/api/delegate/agy", post(post_delegate_agy))
         .route("/api/sync/models", get(get_models_manifest))
@@ -539,6 +545,7 @@ async fn post_agent_run(
         &state.registry,
         &state.zones,
         &state.learning,
+        &state.mcp_registry,
         &state.http,
         &req,
     )
@@ -1356,6 +1363,45 @@ async fn get_external_models() -> Json<Value> {
         .await
         .unwrap_or_default();
     Json(json!({ "models": models }))
+}
+
+async fn get_mcp_servers(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "servers": state.mcp_registry.list() }))
+}
+
+async fn post_mcp_server(
+    State(state): State<AppState>,
+    Json(req): Json<McpServerConfig>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let servers = state
+        .mcp_registry
+        .upsert(req)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "servers": servers })))
+}
+
+async fn post_mcp_server_remove(
+    State(state): State<AppState>,
+    Json(req): Json<DeleteKeyRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let servers = state
+        .mcp_registry
+        .remove(&req.key)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "servers": servers })))
+}
+
+async fn post_mcp_server_probe(
+    State(state): State<AppState>,
+    Json(req): Json<DeleteKeyRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let Some(server) = state.mcp_registry.get(&req.key) else {
+        return Err((StatusCode::NOT_FOUND, format!("MCP server '{}' not found", req.key)));
+    };
+    let tools = list_mcp_tools(&server)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "server": server.id, "tools": tools })))
 }
 
 async fn post_hf_download(
@@ -2393,6 +2439,7 @@ mod e2e_tests {
             downloads: DownloadManager::new(),
             engine: EngineManager::new(&zones.cache_root),
             learning: LearningStore::new(&zones.cache_root),
+            mcp_registry: McpRegistry::new(&zones.cache_root),
             allowed_folders: Arc::new(RwLock::new(Vec::new())),
             http: reqwest::Client::new(),
         };
