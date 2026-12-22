@@ -317,6 +317,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rpc/stop", post(post_rpc_stop))
         .route("/api/pool/start", post(post_pool_start))
         .route("/api/pool/stop", post(post_pool_stop))
+        .route("/api/mesh/workers", get(get_mesh_workers))
+        .route("/api/mesh/dispatch", post(post_mesh_dispatch))
         .route("/api/hf/search", get(get_hf_search))
         .route("/api/hf/download", post(post_hf_download))
         .route("/api/hf/download-repo", post(post_hf_download_repo))
@@ -1441,6 +1443,368 @@ async fn post_pool_stop(State(state): State<AppState>) -> Json<Value> {
     }
     let st = state.supervisor.status(state.config.llm.rpc_port).await;
     Json(json!({ "ok": true, "supervisor": st }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MeshWorker {
+    node: String,
+    label: String,
+    endpoint: String,
+    model: String,
+    vendor: String,
+    speed_score: u32,
+    is_loaded: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshDispatchTask {
+    id: String,
+    prompt: String,
+    #[serde(default = "default_dispatch_max_tokens")]
+    max_tokens: u32,
+}
+
+fn default_dispatch_max_tokens() -> u32 {
+    800
+}
+
+#[derive(Debug, Deserialize)]
+struct MeshDispatchRequest {
+    tasks: Vec<MeshDispatchTask>,
+    #[serde(default)]
+    system_prompt: Option<String>,
+    #[serde(default = "default_dispatch_temp")]
+    temperature: f32,
+    /// Optional explicit worker limit (e.g. 1 to force single-node baseline)
+    #[serde(default)]
+    max_workers: Option<usize>,
+    /// Optional filter to match worker node name (case-insensitive substring)
+    #[serde(default)]
+    node_filter: Option<String>,
+}
+
+fn default_dispatch_temp() -> f32 {
+    0.1
+}
+
+fn estimate_worker_speed_score(vendor: &str, total_vram_gb: f64, is_loaded: bool) -> u32 {
+    let base = match vendor {
+        "nvidia" => 1000,
+        "apple" => 500,
+        "amd" => 400,
+        _ => 100,
+    };
+    let vram_bonus = (total_vram_gb.clamp(0.0, 128.0) * 5.0) as u32;
+    let loaded_bonus = if is_loaded { 200 } else { 0 };
+    base + vram_bonus + loaded_bonus
+}
+
+async fn discover_reachable_mesh_workers(state: &AppState) -> Vec<MeshWorker> {
+    let nodes = state.registry.all_nodes_ranked().await;
+    let mut candidates: Vec<(String, String, String, Option<String>, String, f64, bool)> = Vec::new();
+    let mut seen_endpoints = std::collections::HashSet::new();
+
+    for node in nodes {
+        if node.status != NodeStatus::Idle {
+            continue;
+        }
+        let primary_gpu = node.gpus.first();
+        let vendor = primary_gpu
+            .map(|g| g.vendor.as_str())
+            .unwrap_or("cpu")
+            .to_string();
+        let vram = primary_gpu.map(|g| g.total_vram_gb).unwrap_or(0.0);
+
+        // 1) Discovered runtimes (Unsloth Studio, LM Studio, Ollama, vLLM, etc.)
+        for srv in &node.discovered_servers {
+            let ep = srv.endpoint.trim_end_matches('/').to_string();
+            let is_loaded = !srv.loaded_models.is_empty();
+            let preferred_model = srv
+                .loaded_models
+                .first()
+                .or_else(|| srv.models.first())
+                .cloned();
+            if seen_endpoints.insert((node.name.clone(), ep.clone())) {
+                candidates.push((
+                    node.name.clone(),
+                    srv.label.clone(),
+                    ep,
+                    preferred_model,
+                    vendor.clone(),
+                    vram,
+                    is_loaded,
+                ));
+            }
+        }
+
+        // 2) Managed llama-server endpoint (if reachable and not already listed)
+        if node.llm_reachable {
+            if let Some(ep_raw) = node.llm_endpoint.as_ref() {
+                let ep = ep_raw.trim_end_matches('/').to_string();
+                if seen_endpoints.insert((node.name.clone(), ep.clone())) {
+                    candidates.push((
+                        node.name.clone(),
+                        "llama-server".to_string(),
+                        ep,
+                        None,
+                        vendor.clone(),
+                        vram,
+                        true,
+                    ));
+                }
+            }
+        }
+    }
+
+    // Probe all candidates concurrently with a short timeout so localhost-bound ports are skipped immediately
+    let mut futs = Vec::new();
+    for (node, label, ep, preferred_model, vendor, vram, is_loaded) in candidates {
+        let http = state.http.clone();
+        futs.push(tokio::spawn(async move {
+            let models_url = format!("{}/v1/models", ep);
+            let resp = tokio::time::timeout(Duration::from_millis(1800), http.get(&models_url).send())
+                .await
+                .ok()?
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body: Value = resp.json().await.ok()?;
+            let probed_model = body
+                .get("data")
+                .and_then(|d| d.as_array())
+                .and_then(|arr| {
+                    // Prefer an explicitly loaded model if reported
+                    arr.iter()
+                        .find(|m| m.get("loaded").and_then(|v| v.as_bool()) == Some(true))
+                        .or_else(|| arr.first())
+                })
+                .and_then(|m| m.get("id"))
+                .and_then(|id| id.as_str())
+                .map(|s| s.to_string());
+            let model = preferred_model.or(probed_model)?;
+            let speed_score = estimate_worker_speed_score(&vendor, vram, is_loaded);
+            Some(MeshWorker {
+                node,
+                label,
+                endpoint: ep,
+                model,
+                vendor,
+                speed_score,
+                is_loaded,
+            })
+        }));
+    }
+
+    let mut workers = Vec::new();
+    for f in futs {
+        if let Ok(Some(w)) = f.await {
+            workers.push(w);
+        }
+    }
+    workers.sort_by(|a, b| b.speed_score.cmp(&a.speed_score));
+    workers
+}
+
+async fn get_mesh_workers(State(state): State<AppState>) -> Json<Value> {
+    let workers = discover_reachable_mesh_workers(&state).await;
+    Json(json!({ "workers": workers, "count": workers.len() }))
+}
+
+async fn post_mesh_dispatch(
+    State(state): State<AppState>,
+    Json(req): Json<MeshDispatchRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if req.tasks.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "tasks list cannot be empty".into()));
+    }
+
+    let mut workers = discover_reachable_mesh_workers(&state).await;
+    if let Some(ref f) = req.node_filter {
+        let needle = f.to_ascii_lowercase();
+        workers.retain(|w| w.node.to_ascii_lowercase().contains(&needle));
+    }
+    // Keep at most one active inference endpoint per physical node so parallel fan-out doesn't contend on one GPU
+    let mut seen_nodes = std::collections::HashSet::new();
+    workers.retain(|w| seen_nodes.insert(w.node.clone()));
+    if let Some(limit) = req.max_workers {
+        workers.truncate(limit.max(1));
+    }
+    if workers.is_empty() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No reachable IDLE LLM workers found across the mesh".into(),
+        ));
+    }
+
+    let t_start = std::time::Instant::now();
+    let tasks = Arc::new(req.tasks);
+    let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let system_prompt = req.system_prompt.clone();
+    let temp = req.temperature;
+
+    let mut handles = Vec::new();
+    for worker in workers.clone() {
+        let http = state.http.clone();
+        let tasks_ref = Arc::clone(&tasks);
+        let idx_ref = Arc::clone(&next_idx);
+        let sys_ref = system_prompt.clone();
+        handles.push(tokio::spawn(async move {
+            let mut local_results = Vec::new();
+            let mut worker_tokens: u64 = 0;
+            let mut worker_secs: f64 = 0.0;
+            loop {
+                let i = idx_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if i >= tasks_ref.len() {
+                    break;
+                }
+                let task = &tasks_ref[i];
+                let mut messages = Vec::new();
+                if let Some(ref sys) = sys_ref {
+                    if !sys.trim().is_empty() {
+                        messages.push(json!({ "role": "system", "content": sys }));
+                    }
+                }
+                messages.push(json!({ "role": "user", "content": task.prompt }));
+
+                let url = format!("{}/v1/chat/completions", worker.endpoint);
+                let payload = json!({
+                    "model": worker.model,
+                    "messages": messages,
+                    "max_tokens": task.max_tokens,
+                    "temperature": temp,
+                    "stream": false
+                });
+
+                let t0 = std::time::Instant::now();
+                let res = http.post(&url).json(&payload).send().await;
+                let dt = t0.elapsed().as_secs_f64();
+
+                match res {
+                    Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                        Ok(body) => {
+                            let content = body
+                                .pointer("/choices/0/message/content")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let comp_tokens = body
+                                .pointer("/usage/completion_tokens")
+                                .and_then(|v| v.as_u64())
+                                .or_else(|| body.pointer("/timings/predicted_n").and_then(|v| v.as_u64()))
+                                .unwrap_or(0);
+                            let tok_s = if dt > 0.0 {
+                                comp_tokens as f64 / dt
+                            } else {
+                                0.0
+                            };
+                            worker_tokens += comp_tokens;
+                            worker_secs += dt;
+                            local_results.push(json!({
+                                "id": task.id,
+                                "node": worker.node,
+                                "worker_label": worker.label,
+                                "model": worker.model,
+                                "wall_seconds": (dt * 100.0).round() / 100.0,
+                                "completion_tokens": comp_tokens,
+                                "tok_s": (tok_s * 100.0).round() / 100.0,
+                                "content": content,
+                                "error": Value::Null
+                            }));
+                        }
+                        Err(e) => {
+                            local_results.push(json!({
+                                "id": task.id,
+                                "node": worker.node,
+                                "worker_label": worker.label,
+                                "model": worker.model,
+                                "wall_seconds": (dt * 100.0).round() / 100.0,
+                                "completion_tokens": 0,
+                                "tok_s": 0.0,
+                                "content": "",
+                                "error": e.to_string()
+                            }));
+                        }
+                    },
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let txt = resp.text().await.unwrap_or_default();
+                        local_results.push(json!({
+                            "id": task.id,
+                            "node": worker.node,
+                            "worker_label": worker.label,
+                            "model": worker.model,
+                            "wall_seconds": (dt * 100.0).round() / 100.0,
+                            "completion_tokens": 0,
+                            "tok_s": 0.0,
+                            "content": "",
+                            "error": format!("HTTP {}: {}", status, txt.chars().take(200).collect::<String>())
+                        }));
+                    }
+                    Err(e) => {
+                        local_results.push(json!({
+                            "id": task.id,
+                            "node": worker.node,
+                            "worker_label": worker.label,
+                            "model": worker.model,
+                            "wall_seconds": (dt * 100.0).round() / 100.0,
+                            "completion_tokens": 0,
+                            "tok_s": 0.0,
+                            "content": "",
+                            "error": e.to_string()
+                        }));
+                    }
+                }
+            }
+            let avg_tps = if worker_secs > 0.0 {
+                worker_tokens as f64 / worker_secs
+            } else {
+                0.0
+            };
+            (
+                json!({
+                    "node": worker.node,
+                    "label": worker.label,
+                    "endpoint": worker.endpoint,
+                    "model": worker.model,
+                    "tasks_completed": local_results.len(),
+                    "completion_tokens": worker_tokens,
+                    "avg_tok_s": (avg_tps * 100.0).round() / 100.0
+                }),
+                local_results,
+            )
+        }));
+    }
+
+    let mut worker_summaries = Vec::new();
+    let mut all_results = Vec::new();
+    let mut total_tokens: u64 = 0;
+    for h in handles {
+        if let Ok((w_sum, res_list)) = h.await {
+            total_tokens += w_sum
+                .get("completion_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            worker_summaries.push(w_sum);
+            all_results.extend(res_list);
+        }
+    }
+
+    let wall_seconds = t_start.elapsed().as_secs_f64();
+    let aggregate_tok_s = if wall_seconds > 0.0 {
+        total_tokens as f64 / wall_seconds
+    } else {
+        0.0
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "wall_seconds": (wall_seconds * 100.0).round() / 100.0,
+        "total_completion_tokens": total_tokens,
+        "aggregate_tok_s": (aggregate_tok_s * 100.0).round() / 100.0,
+        "workers_used": worker_summaries,
+        "results": all_results
+    })))
 }
 
 async fn build_hardware_profile_for_query(
