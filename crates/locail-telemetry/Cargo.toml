@@ -8,6 +8,7 @@ license.workspace = true
 locail-core = { path = "../locail-core" }
 anyhow.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
 mdns-sd.workspace = true
 reqwest.workspace = true
 serde.workspace = true

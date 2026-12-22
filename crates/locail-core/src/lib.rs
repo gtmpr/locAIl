@@ -25,6 +25,27 @@ pub struct GpuDevice {
     pub utilization_pct: u32,
     pub external_busy: bool,
     pub busy_reason: Option<String>,
+    #[serde(default)]
+    pub compute_capability: Option<String>,
+    #[serde(default)]
+    pub preferred_formats: Vec<String>,
+    #[serde(default)]
+    pub supports_nvfp4: bool,
+    #[serde(default)]
+    pub supports_fp8: bool,
+    #[serde(default)]
+    pub supports_mlx: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredServer {
+    pub id: String,
+    pub label: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub loaded_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,7 +81,42 @@ pub struct NodeInfo {
     pub rpc_worker_running: bool,
     #[serde(default = "default_rpc_port")]
     pub rpc_port: u16,
+    #[serde(default)]
+    pub discovered_servers: Vec<DiscoveredServer>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Derives optimal quantization/runtime formats from CUDA compute capability (zero hardcoded GPU names).
+/// Returns `(preferred_formats, supports_nvfp4, supports_fp8)`.
+pub fn classify_nvidia_capabilities(major: i32, minor: i32) -> (Vec<String>, bool, bool) {
+    if major >= 10 {
+        (
+            vec!["nvfp4".into(), "fp8".into(), "gguf".into()],
+            true,
+            true,
+        )
+    } else if (major == 8 && minor >= 9) || major == 9 {
+        (
+            vec!["fp8".into(), "gguf".into(), "awq".into()],
+            false,
+            true,
+        )
+    } else if major == 8 {
+        (vec!["gguf".into(), "awq".into()], false, false)
+    } else {
+        (vec!["gguf".into()], false, false)
+    }
+}
+
+/// Sorts model IDs so formats matching `preferred_formats` (e.g. `mlx`/`splash` on Mac, `nvfp4`/`fp8` on CUDA) appear first.
+pub fn sort_models_for_formats(models: &mut [String], preferred_formats: &[String]) {
+    models.sort_by_key(|id| {
+        let lower = id.to_lowercase();
+        preferred_formats
+            .iter()
+            .position(|fmt| lower.contains(&fmt.to_lowercase()))
+            .unwrap_or(preferred_formats.len())
+    });
 }
 
 impl NodeInfo {
@@ -425,6 +481,11 @@ mod tests {
                 utilization_pct: 2,
                 external_busy: false,
                 busy_reason: None,
+                compute_capability: Some("8.9".into()),
+                preferred_formats: vec!["fp8".into(), "gguf".into()],
+                supports_nvfp4: false,
+                supports_fp8: true,
+                supports_mlx: false,
             }],
             capabilities: vec!["coder-fast".into()],
             cli_adapters: vec![],
@@ -432,6 +493,7 @@ mod tests {
             priority_weight: 1.5,
             rpc_worker_running: false,
             rpc_port: 50052,
+            discovered_servers: vec![],
             updated_at: now,
         };
         let node_busy = NodeInfo {
@@ -459,6 +521,11 @@ mod tests {
                 utilization_pct: 5,
                 external_busy: false,
                 busy_reason: None,
+                compute_capability: Some("apple-metal".into()),
+                preferred_formats: vec!["mlx".into(), "splash".into(), "gguf".into()],
+                supports_nvfp4: false,
+                supports_fp8: false,
+                supports_mlx: true,
             }],
             capabilities: vec!["coder-fast".into()],
             cli_adapters: vec!["claude".into(), "agy".into()],
@@ -466,10 +533,35 @@ mod tests {
             priority_weight: 1.0,
             rpc_worker_running: false,
             rpc_port: 50052,
+            discovered_servers: vec![],
             updated_at: now,
         };
 
         assert!(node_desktop_fast.routing_score() > node_laptop.routing_score());
         assert!(node_busy.routing_score() < 0.0);
+    }
+
+    #[test]
+    fn classifies_nvidia_compute_capabilities_without_hardcoding() {
+        let (fmts_bw, nvfp4_bw, fp8_bw) = classify_nvidia_capabilities(12, 0);
+        assert!(nvfp4_bw && fp8_bw);
+        assert_eq!(fmts_bw[0], "nvfp4");
+
+        let (fmts_ada, nvfp4_ada, fp8_ada) = classify_nvidia_capabilities(8, 9);
+        assert!(!nvfp4_ada && fp8_ada);
+        assert_eq!(fmts_ada[0], "fp8");
+
+        let (fmts_amp, nvfp4_amp, fp8_amp) = classify_nvidia_capabilities(8, 6);
+        assert!(!nvfp4_amp && !fp8_amp);
+        assert_eq!(fmts_amp[0], "gguf");
+
+        let mut models = vec![
+            "org/model-gguf".to_string(),
+            "org/model-Splash-4bit".to_string(),
+            "org/model-mlx-4bit".to_string(),
+        ];
+        sort_models_for_formats(&mut models, &["mlx".into(), "splash".into(), "gguf".into()]);
+        assert_eq!(models[0], "org/model-mlx-4bit");
+        assert_eq!(models[1], "org/model-Splash-4bit");
     }
 }

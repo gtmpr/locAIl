@@ -16,7 +16,7 @@
         </div>
         <div>
           <div class="brand-name">locAIl Studio</div>
-          <div class="brand-sub" id="appVersion">v0.11.0 · MIT</div>
+          <div class="brand-sub" id="appVersion">v0.12.0 · MIT</div>
         </div>
       </div>
 
@@ -195,20 +195,33 @@
 
         <div class="two-col">
           <div class="panel">
-            <div class="panel-title">Discover GGUF Models (Hugging Face)</div>
+            <div class="row" style="margin-bottom:8px;">
+              <div class="panel-title" style="margin:0;">Discover Models (Hardware-Optimized HF Search)</div>
+              <select id="hfTargetNode" class="select-pill" onchange="onHfTargetChange()">
+                <option value="">Auto (Best Node)</option>
+              </select>
+            </div>
+            <div id="hfHardwareHint" class="meta" style="margin-bottom:8px;">Detecting hardware capabilities...</div>
             <div class="search-row">
-              <input id="hfQuery" placeholder="Search GGUF models (e.g. Qwen2.5-Coder, Gemma-3, DeepSeek)" value="Qwen2.5-Coder" onkeydown="if(event.key==='Enter')searchHf()" />
+              <input id="hfQuery" placeholder="Search models (e.g. Qwen3, Gemma, DeepSeek)" value="Qwen3" onkeydown="if(event.key==='Enter')searchHf()" />
               <button class="btn-primary" onclick="searchHf()">Search</button>
             </div>
-            <div class="chips-row">
-              <button class="chip" onclick="quickHf('Qwen2.5-Coder-7B GGUF')">Coding 7B</button>
-              <button class="chip" onclick="quickHf('Qwen2.5-Coder-14B GGUF')">Coding 14B</button>
-              <button class="chip" onclick="quickHf('Qwen2.5-Coder-32B GGUF')">Coding 32B</button>
-              <button class="chip" onclick="quickHf('Qwen2.5-VL-7B GGUF')">Vision / GUI</button>
-              <button class="chip" onclick="quickHf('DeepSeek-R1-Distill GGUF')">Reasoning</button>
+            <div id="hfFormatPills" class="chips-row" style="margin-bottom:6px;">
+              <button class="chip active" data-fmt="auto" onclick="setHfFormat('auto', this)">Auto (Best)</button>
+              <button class="chip" data-fmt="mlx" onclick="setHfFormat('mlx', this)">MLX</button>
+              <button class="chip" data-fmt="splash" onclick="setHfFormat('splash', this)">Splash</button>
+              <button class="chip" data-fmt="nvfp4" onclick="setHfFormat('nvfp4', this)">NVFP4</button>
+              <button class="chip" data-fmt="fp8" onclick="setHfFormat('fp8', this)">FP8</button>
+              <button class="chip" data-fmt="gguf" onclick="setHfFormat('gguf', this)">GGUF</button>
+            </div>
+            <div id="hfQuickChips" class="chips-row">
+              <button class="chip" onclick="quickHf('Qwen3')">Qwen3</button>
+              <button class="chip" onclick="quickHf('Qwen2.5-Coder')">Coding</button>
+              <button class="chip" onclick="quickHf('Gemma')">Gemma</button>
+              <button class="chip" onclick="quickHf('DeepSeek-R1')">Reasoning</button>
             </div>
             <div id="hfDownloads"></div>
-            <div id="hfResults" class="meta">Click <b>Search</b> or pick a category chip to browse GGUF models with live hardware fit badges.</div>
+            <div id="hfResults" class="meta">Click <b>Search</b> or pick a category chip — MLX &amp; Splash are prioritized on Apple Silicon, NVFP4/FP8 on supported NVIDIA CUDA.</div>
           </div>
 
           <div class="panel">

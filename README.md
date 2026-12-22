@@ -6,10 +6,11 @@ Designed for developers with heterogeneous personal hardware (e.g., an Apple Sil
 
 ---
 
-## Status: What's Done (v0.11.0 — locAIl Studio)
+## Status: What's Done (v0.12.0 — locAIl Studio)
 
 | Component | Status | Details |
 | :--- | :---: | :--- |
+| **Live Runtime Discovery & Hardware-Optimal Search (v0.12)** | Done | Auto-probes **Unsloth Studio (`:8888`)**, **LM Studio (`:1234`)**, **Ollama (`:11434`)**, **MLX/vLLM (`:8000`)**, and **Jan (`:1337`)**; scans **LM Studio / Unsloth** models read-only; detects **Apple Silicon MLX/Splash** and **CUDA Compute Capability** (`NVFP4` on SM 10+, `FP8` on SM 8.9+, `GGUF` universally) to rank Hugging Face search results and Chat models automatically. |
 | **Tailscale + mDNS Discovery & Self-Eviction Guard (v0.11)** | Done | Zero-config `_locail._tcp.local.` mDNS + automatic **Tailscale (`100.x.y.z`) peer discovery**, manual peer persistence (`/api/peers/add`), remote loopback `llm_endpoint` rewriting, and **owned-PID NVML/macOS guards** so active local LLMs & Windows WDDM compositors never trigger false self-eviction. |
 | **On-Demand Auto-Load, Streaming Sync & Failover (v0.11)** | Done | Cold-start `/v1/chat/completions` auto-loads a matching cached `.gguf` on the highest-ranked IDLE GPU (`X-Locail-AutoLoaded`), displays live **`tok/s`**, fails over across IDLE nodes, uses `.blake3-cache.json` + constant-RAM streaming blob transfers, and **auto-syncs Zone 1 folders** on remote GPU dispatch. |
 | **Hybrid Local + Frontier Autonomous Agent (v0.11)** | Done | Zone 3 Autonomous Agent runs on local GPUs or installed CLIs (`claude`, `agy`) with optional frontier auto-escalation, `<think>` / `reasoning_content` + multi-JSON tool parsing, inline **diff previews**, and **Golden Example** saving. |

@@ -1,5 +1,7 @@
 let latestPeers = [];
 let latestDetectedAgents = [];
+let latestDiscoveredServers = [];
+let selectedHfFormat = 'auto';
 let chatHistory = [];
 let currentPreviewFile = null;
 let attachedContext = null;
@@ -179,20 +181,51 @@ function populateDynamicBackends(agentsData) {
   const prev = sel.value;
   const caps = (agentsData && agentsData.local_capabilities) || ['coder-fast'];
   const agents = (agentsData && agentsData.agents) || [];
+  const servers = (agentsData && agentsData.discovered_servers) || [];
   latestDetectedAgents = agents;
+  latestDiscoveredServers = servers;
 
   const runnableAgents = agents.filter(a => a.runnable_via_chat);
   let html = '';
+
+  const liveModels = [];
+  for (const s of servers) {
+    for (const m of (s.models || [])) {
+      liveModels.push({ val: `${s.id}::${m}`, label: `${s.label} · ${m} (${s.node})` });
+    }
+  }
+  if (liveModels.length) {
+    html += `<optgroup label="Live Local &amp; Mesh Runtimes (Unsloth / LM Studio / Ollama)">`;
+    for (const lm of liveModels) {
+      html += `<option value="${escapeHtml(lm.val)}">${escapeHtml(lm.label)}</option>`;
+    }
+    html += `</optgroup>`;
+  }
+
+  html += `<optgroup label="Local GPU Smart Routing">`;
   for (const c of caps) {
     html += `<option value="${escapeHtml(c)}">Local GPU · ${escapeHtml(c)}</option>`;
   }
-  for (const a of runnableAgents) {
-    html += `<option value="${escapeHtml(a.id)}">${escapeHtml(a.label)} (${escapeHtml(a.id)})</option>`;
+  html += `</optgroup>`;
+
+  if (runnableAgents.length) {
+    html += `<optgroup label="Installed Frontier CLIs">`;
+    for (const a of runnableAgents) {
+      html += `<option value="${escapeHtml(a.id)}">${escapeHtml(a.label)} (${escapeHtml(a.id)})</option>`;
+    }
+    html += `</optgroup>`;
   }
+
   sel.innerHTML = html;
   if (Array.from(sel.options).some(o => o.value === prev)) {
     sel.value = prev;
   }
+}
+
+function isLiveRuntimeModel(modelId) {
+  if (!modelId) return false;
+  if (modelId.includes('::')) return true;
+  return latestDiscoveredServers.some(s => (s.models || []).includes(modelId));
 }
 
 function isDetectedCliModel(modelId) {
@@ -217,6 +250,17 @@ function updateChatReadiness() {
     input.placeholder = chatMode === 'agent'
       ? `Describe an autonomous task for ${model} (runs safely in Zone 3)...`
       : `Message ${model}... (⌘/Ctrl + Enter to send)`;
+    return;
+  }
+
+  if (isLiveRuntimeModel(model)) {
+    const [sid] = model.split('::');
+    const srv = latestDiscoveredServers.find(s => s.id === sid) || latestDiscoveredServers[0];
+    badge.className = 'badge IDLE';
+    badge.textContent = srv ? `Ready · ${srv.label}` : 'Ready · Live Runtime';
+    banner.style.display = 'none';
+    sendBtn.disabled = false;
+    input.placeholder = `Message ${model}... (⌘/Ctrl + Enter to send)`;
     return;
   }
 
@@ -344,6 +388,7 @@ async function refresh() {
     ]);
     latestPeers = peers;
     populateDynamicBackends(agentsData);
+    populateHfTargetNodes(peers);
     updateChatReadiness();
     renderLearnState(learnData);
 
@@ -415,10 +460,14 @@ async function refresh() {
       const gpus = (n.gpus || []).map(g => {
         const used = Math.max(0, g.total_vram_gb - g.free_vram_gb);
         const pct = g.total_vram_gb > 0 ? Math.min(100, (used / g.total_vram_gb) * 100) : 0;
+        const fmts = (g.preferred_formats || ['gguf']).map(f => f.toUpperCase()).join(' / ');
+        const ccTag = g.compute_capability ? `SM ${g.compute_capability} · ` : '';
         return `<div class="meta"><b>${g.name}</b> <span style="float:right;font-family:var(--mono)">${g.free_vram_gb.toFixed(1)} / ${g.total_vram_gb.toFixed(1)} GB free</span></div>
                 <div class="bar"><div style="width:${pct}%"></div></div>
-                <div class="meta" style="margin-top:-6px;margin-bottom:8px;">Utilization: ${g.utilization_pct}% · ${g.vendor.toUpperCase()}</div>`;
+                <div class="meta" style="margin-top:-6px;margin-bottom:8px;">Utilization: ${g.utilization_pct}% · ${ccTag}Best: <b>${fmts}</b></div>`;
       }).join('');
+      const srvs = (n.discovered_servers || []).map(s => `<span class="badge IDLE">${escapeHtml(s.label)} (${(s.models || []).length})</span>`).join(' ');
+      const apps = (n.detected_agents || []).filter(a => a.kind !== 'cli').map(a => escapeHtml(a.label)).join(', ');
       return `<div class="panel" style="margin-bottom:0">
         <div class="row" style="margin-bottom:6px">
           <strong style="font-size:15px">${n.name}</strong>
@@ -427,6 +476,8 @@ async function refresh() {
         <div class="meta" style="margin-bottom:10px;font-family:var(--mono)">${n.os}/${n.arch} · weight=${(n.priority_weight || 1).toFixed(1)} · ${n.endpoint}</div>
         ${n.status_reason ? `<div class="meta" style="color:var(--amber);margin-bottom:8px;">${n.status_reason}</div>` : ''}
         ${gpus}
+        ${srvs ? `<div class="meta" style="margin-bottom:6px;">Live Runtimes: ${srvs}</div>` : ''}
+        ${apps ? `<div class="meta" style="margin-bottom:6px;">Installed Apps: <b>${apps}</b></div>` : ''}
         <div class="meta" style="padding-top:8px;border-top:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
           <span>LLM: <b>${n.llm_reachable ? 'Ready' : 'Stopped'}</b>${n.rpc_worker_running ? ` · <span class="badge IDLE">RPC :${n.rpc_port || 50052}</span>` : ''} &nbsp;·&nbsp; CLIs: <b>${(n.cli_adapters || []).join(', ') || 'none'}</b></span>
         </div>
@@ -461,9 +512,26 @@ async function refresh() {
         </div>
       </div>`;
     }));
-    document.getElementById('peerModels').innerHTML = modelRows.length
+    const extRows = pm.flatMap(p => (p.external_models || []).map(m => {
+      const escFull = m.path.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+      const fmtBadge = `<span class="badge FIT">${escapeHtml((m.format || 'gguf').toUpperCase())}</span>`;
+      const actionHtml = m.runnable_via_llama && p.is_local
+        ? `<button class="btn-sm btn-primary" onclick="launchModel('${escFull}', false)">Run Local</button><button class="btn-sm" onclick="launchModel('${escFull}', true)">Pool GPUs</button>`
+        : `<span class="meta">${escapeHtml(m.source)} (read-only)</span>`;
+      return `<div class="row" style="padding:8px 0;border-bottom:1px solid var(--border);">
+        <div>
+          <b style="font-size:12.5px">${escapeHtml(m.name)}</b>
+          <div class="meta">${fmtBytes(m.size_bytes)} on ${escapeHtml(p.node)} · ${fmtBadge}</div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">${actionHtml}</div>
+      </div>`;
+    }));
+    const extSection = extRows.length
+      ? `<div class="divider"></div><div class="panel-title" style="margin-bottom:6px;">Detected External Models (LM Studio / Unsloth — Read-Only)</div>${extRows.join('')}`
+      : '';
+    document.getElementById('peerModels').innerHTML = (modelRows.length
       ? modelRows.join('')
-      : 'No cached .gguf models in Zone 4 yet. Search & download one on the left.';
+      : 'No cached .gguf models in Zone 4 yet. Search & download one on the left.') + extSection;
 
     const fl = foldersData.folders || [];
     const wsSel = document.getElementById('chatWorkspace');
@@ -782,30 +850,93 @@ function clearChat() {
   document.getElementById('chatLog').innerHTML = '';
 }
 
+function populateHfTargetNodes(peers) {
+  const sel = document.getElementById('hfTargetNode');
+  if (!sel) return;
+  const prev = sel.value;
+  let html = `<option value="">Auto (Best Node)</option>`;
+  for (const n of peers) {
+    if (n.status === 'OFFLINE') continue;
+    const g = (n.gpus || [])[0];
+    const fmts = g ? (g.preferred_formats || ['gguf']).map(f => f.toUpperCase()).join('/') : 'GGUF';
+    html += `<option value="${escapeHtml(n.name)}">${escapeHtml(n.name)} · ${fmts}</option>`;
+  }
+  html += `<option value="pool">Full GPU Pool (GGUF RPC)</option>`;
+  sel.innerHTML = html;
+  if (Array.from(sel.options).some(o => o.value === prev)) sel.value = prev;
+
+  const chosen = peers.find(n => n.name === sel.value) || peers[0];
+  const hint = document.getElementById('hfHardwareHint');
+  if (hint && chosen && (chosen.gpus || [])[0]) {
+    const g = chosen.gpus[0];
+    const fmts = (g.preferred_formats || ['gguf']).map(f => f.toUpperCase()).join(' → ');
+    hint.innerHTML = `Optimizing for <b>${escapeHtml(chosen.name)}</b> (${escapeHtml(g.name)}, ${g.free_vram_gb.toFixed(1)} GB free) · Priority: <b>${fmts}</b>`;
+  }
+}
+
+function onHfTargetChange() {
+  populateHfTargetNodes(latestPeers);
+  searchHf();
+}
+
+function setHfFormat(fmt, btn) {
+  selectedHfFormat = fmt;
+  document.querySelectorAll('#hfFormatPills .chip').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  searchHf();
+}
+
 function quickHf(q) { document.getElementById('hfQuery').value = q; searchHf(); }
 
 async function searchHf() {
   const q = document.getElementById('hfQuery').value.trim();
+  const targetNode = document.getElementById('hfTargetNode')?.value || '';
   const box = document.getElementById('hfResults');
-  box.textContent = 'Searching Hugging Face Hub...';
-  const r = await fetch('/api/hf/search?q=' + encodeURIComponent(q));
+  box.textContent = 'Searching Hugging Face Hub for optimal hardware formats...';
+  let url = `/api/hf/search?q=${encodeURIComponent(q)}&format=${encodeURIComponent(selectedHfFormat)}`;
+  if (targetNode) url += `&target_node=${encodeURIComponent(targetNode)}`;
+  const r = await fetch(url);
   if (!r.ok) { box.textContent = 'Search failed: ' + await r.text(); return; }
-  const results = (await r.json()).results || [];
-  if (!results.length) { box.textContent = 'No GGUF models found.'; return; }
-  box.innerHTML = results.map(m => `
-    <div style="margin-bottom:10px;padding:11px;background:#080b10;border:1px solid var(--border);border-radius:10px;">
-      <div class="row" style="margin-bottom:6px;">
-        <strong style="font-size:13px">${m.repo_id}</strong>
-        <span class="meta">↓ ${m.downloads.toLocaleString()}</span>
-      </div>
-      ${m.gguf_files.map(f => `
-        <div class="row" style="margin-bottom:4px;font-size:12px;">
-          <span>${f.filename} (${f.size_gb} GB) ${computeFitBadge(f.size_gb)}</span>
-          <button class="btn-sm" onclick="downloadHf('${m.repo_id}','${f.filename}')">Download</button>
+  const data = await r.json();
+  const results = data.results || [];
+  if (!results.length) { box.textContent = 'No matching models found.'; return; }
+  box.innerHTML = results.map(m => {
+    const fmt = (m.format || 'gguf').toUpperCase();
+    const escRepo = m.repo_id.replace(/'/g, "\\'");
+    const filesHtml = m.is_multi_file_repo
+      ? `<div class="row" style="margin-bottom:4px;font-size:12px;">
+          <span>Full ${fmt} Repository (${m.total_size_gb} GB) ${computeFitBadge(m.total_size_gb)}</span>
+          <button class="btn-sm btn-primary" onclick="downloadHfRepo('${escRepo}')">Download Repo</button>
+        </div>`
+      : (m.gguf_files || []).map(f => `
+          <div class="row" style="margin-bottom:4px;font-size:12px;">
+            <span>${f.filename} (${f.size_gb} GB) ${computeFitBadge(f.size_gb)}</span>
+            <button class="btn-sm" onclick="downloadHf('${escRepo}','${f.filename}')">Download</button>
+          </div>
+        `).join('');
+    return `
+      <div style="margin-bottom:10px;padding:11px;background:#080b10;border:1px solid var(--border);border-radius:10px;">
+        <div class="row" style="margin-bottom:6px;">
+          <div>
+            <strong style="font-size:13px">${escapeHtml(m.repo_id)}</strong>
+            <span class="badge FIT" style="margin-left:6px;">${fmt}</span>
+            <span class="meta" style="margin-left:6px;">${escapeHtml(m.hardware_match || '')}</span>
+          </div>
+          <span class="meta">↓ ${m.downloads.toLocaleString()}</span>
         </div>
-      `).join('')}
-    </div>
-  `).join('');
+        ${filesHtml}
+      </div>
+    `;
+  }).join('');
+}
+
+async function downloadHfRepo(repo_id) {
+  toast('Downloading ' + repo_id + ' into Zone 4...');
+  await fetch('/api/hf/download-repo', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo_id })
+  });
+  await refresh();
 }
 
 async function downloadHf(repo_id, filename) {

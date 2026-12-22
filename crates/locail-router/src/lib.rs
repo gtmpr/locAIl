@@ -14,7 +14,10 @@ use locail_sandbox::{
     gc_audit, gc_sweep, run_ephemeral, run_ephemeral_test, EphemeralRunRequest,
     EphemeralSandbox, EphemeralTestRequest,
 };
-use locail_sync::{build_folder_manifest, build_models_manifest, pull_blob_from_peer, SyncManifest};
+use locail_sync::{
+    build_folder_manifest, build_models_manifest, discover_external_models, pull_blob_from_peer,
+    ExternalModelEntry, SyncManifest,
+};
 use locail_telemetry::PeerRegistry;
 use anyhow::Result;
 use axum::body::Body;
@@ -23,7 +26,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use downloads::{search_hf_gguf, DownloadManager};
+use downloads::{search_hf_hardware_aware, DownloadManager, HardwareSearchProfile};
 use engine::EngineManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -81,12 +84,25 @@ pub struct ApplyWorkspaceFileRequest {
 pub struct HfSearchQuery {
     #[serde(default)]
     pub q: String,
+    #[serde(default)]
+    pub target_node: Option<String>,
+    #[serde(default = "default_hf_format")]
+    pub format: String,
+}
+
+fn default_hf_format() -> String {
+    "auto".to_string()
 }
 
 #[derive(Debug, Deserialize)]
 pub struct HfDownloadRequest {
     pub repo_id: String,
     pub filename: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HfDownloadRepoRequest {
+    pub repo_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,7 +284,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/pool/stop", post(post_pool_stop))
         .route("/api/hf/search", get(get_hf_search))
         .route("/api/hf/download", post(post_hf_download))
+        .route("/api/hf/download-repo", post(post_hf_download_repo))
         .route("/api/hf/downloads", get(get_hf_downloads))
+        .route("/api/models/external", get(get_external_models))
         .route("/api/delegate/claude", post(post_delegate_claude))
         .route("/api/delegate/agy", post(post_delegate_agy))
         .route("/api/sync/models", get(get_models_manifest))
@@ -862,10 +880,29 @@ async fn get_detected_agents(State(state): State<AppState>) -> Json<Value> {
         }
     }
 
+    let mut servers = Vec::new();
+    for node in &nodes {
+        if node.status == NodeStatus::Offline {
+            continue;
+        }
+        for s in &node.discovered_servers {
+            servers.push(json!({
+                "node": node.name,
+                "node_status": node.status,
+                "id": s.id,
+                "label": s.label,
+                "endpoint": s.endpoint,
+                "models": s.models,
+                "loaded_models": s.loaded_models
+            }));
+        }
+    }
+
     let local_capabilities: Vec<String> = state.config.models.aliases.keys().cloned().collect();
     Json(json!({
         "local_capabilities": local_capabilities,
-        "agents": agents
+        "agents": agents,
+        "discovered_servers": servers
     }))
 }
 
@@ -1221,14 +1258,97 @@ async fn post_pool_stop(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "ok": true, "supervisor": st }))
 }
 
+async fn build_hardware_profile_for_query(
+    state: &AppState,
+    target_node: Option<&str>,
+) -> HardwareSearchProfile {
+    let nodes = state.registry.all_nodes_ranked().await;
+    if target_node == Some("pool") {
+        let idle: Vec<_> = nodes.into_iter().filter(|n| n.status == NodeStatus::Idle).collect();
+        let total_vram: f64 = idle
+            .iter()
+            .flat_map(|n| n.gpus.iter().map(|g| g.total_vram_gb))
+            .sum();
+        let free_vram: f64 = idle
+            .iter()
+            .flat_map(|n| n.gpus.iter().map(|g| g.free_vram_gb))
+            .sum();
+        return HardwareSearchProfile {
+            node_name: format!("GPU Pool ({} nodes)", idle.len()),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            gpu_name: "Pooled Multi-GPU RPC".into(),
+            compute_capability: None,
+            free_vram_gb: free_vram,
+            total_vram_gb: total_vram,
+            preferred_formats: vec!["gguf".into()],
+            supports_nvfp4: false,
+            supports_fp8: false,
+            supports_mlx: false,
+        };
+    }
+
+    let chosen = target_node
+        .and_then(|name| nodes.iter().find(|n| n.name == name).cloned())
+        .or_else(|| nodes.first().cloned())
+        .unwrap_or_else(|| {
+            locail_telemetry::sample_local_node(&state.registry.local_node_id, &state.config, false)
+        });
+
+    let gpu = chosen.gpus.first();
+    HardwareSearchProfile {
+        node_name: chosen.name.clone(),
+        os: chosen.os.clone(),
+        arch: chosen.arch.clone(),
+        gpu_name: gpu.map(|g| g.name.clone()).unwrap_or_else(|| "CPU".into()),
+        compute_capability: gpu.and_then(|g| g.compute_capability.clone()),
+        free_vram_gb: gpu.map(|g| g.free_vram_gb).unwrap_or(chosen.free_ram_gb),
+        total_vram_gb: gpu.map(|g| g.total_vram_gb).unwrap_or(chosen.total_ram_gb),
+        preferred_formats: gpu
+            .map(|g| g.preferred_formats.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["gguf".into()]),
+        supports_nvfp4: gpu.map(|g| g.supports_nvfp4).unwrap_or(false),
+        supports_fp8: gpu.map(|g| g.supports_fp8).unwrap_or(false),
+        supports_mlx: gpu.map(|g| g.supports_mlx).unwrap_or(false),
+    }
+}
+
 async fn get_hf_search(
     State(state): State<AppState>,
     Query(query): Query<HfSearchQuery>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let results = search_hf_gguf(&state.http, &query.q)
+    let profile = build_hardware_profile_for_query(&state, query.target_node.as_deref()).await;
+    let results = search_hf_hardware_aware(&state.http, &query.q, &profile, &query.format)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(json!({ "results": results })))
+    Ok(Json(json!({
+        "hardware_profile": profile,
+        "results": results
+    })))
+}
+
+async fn post_hf_download_repo(
+    State(state): State<AppState>,
+    Json(req): Json<HfDownloadRepoRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let job = state
+        .downloads
+        .start_hf_repo_download(
+            state.http.clone(),
+            state.zones.models_dir.clone(),
+            req.repo_id,
+        )
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::to_value(job).unwrap_or_default()))
+}
+
+async fn get_external_models() -> Json<Value> {
+    let models = tokio::task::spawn_blocking(discover_external_models)
+        .await
+        .unwrap_or_default();
+    Json(json!({ "models": models }))
 }
 
 async fn post_hf_download(
@@ -1333,16 +1453,30 @@ async fn get_all_peer_models(State(state): State<AppState>) -> Json<Value> {
             continue;
         }
         if node.node_id == local_id {
+            let ext = tokio::task::spawn_blocking(discover_external_models)
+                .await
+                .unwrap_or_default();
             if let Ok(m) = build_models_manifest(&state.zones.models_dir) {
                 results.push(json!({
                     "node": node.name,
                     "endpoint": node.endpoint,
                     "is_local": true,
-                    "files": m.files
+                    "files": m.files,
+                    "external_models": ext
                 }));
             }
         } else {
             let url = format!("{}/api/sync/models", node.endpoint.trim_end_matches('/'));
+            let ext_url = format!("{}/api/models/external", node.endpoint.trim_end_matches('/'));
+            let ext: Vec<ExternalModelEntry> = match state.http.get(&ext_url).send().await {
+                Ok(r) if r.status().is_success() => r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v.get("models")?.clone()).ok())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
             if let Ok(resp) = state
                 .http
                 .get(&url)
@@ -1356,7 +1490,8 @@ async fn get_all_peer_models(State(state): State<AppState>) -> Json<Value> {
                             "node": node.name,
                             "endpoint": node.endpoint,
                             "is_local": false,
-                            "files": m.files
+                            "files": m.files,
+                            "external_models": ext
                         }));
                     }
                 }
@@ -1885,6 +2020,56 @@ async fn openai_chat_completions(
             distilled_header = format!("{} skills, {} examples", sk_n, ex_n);
             if let Some(msgs) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
                 msgs.insert(0, json!({ "role": "system", "content": sys_ctx }));
+            }
+        }
+    }
+
+    // Check if the user selected a specific live runtime model (`server_id::model_id`, e.g. `unsloth::...`, `lmstudio::...`)
+    // or a model ID advertised directly by any discovered runtime across IDLE nodes.
+    let (explicit_server_id, target_model_id) = match requested_model.split_once("::") {
+        Some((sid, mid)) => (Some(sid.to_string()), mid.to_string()),
+        None => (None, requested_model.clone()),
+    };
+    let ranked_nodes = state.registry.all_nodes_ranked().await;
+    for node in &ranked_nodes {
+        if node.status != NodeStatus::Idle {
+            continue;
+        }
+        for srv in &node.discovered_servers {
+            let id_matches = explicit_server_id
+                .as_deref()
+                .map(|sid| sid == srv.id)
+                .unwrap_or(true);
+            if id_matches && srv.models.iter().any(|m| m == &target_model_id) {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("model".to_string(), json!(target_model_id));
+                }
+                let url = format!("{}/v1/chat/completions", srv.endpoint.trim_end_matches('/'));
+                info!(
+                    "Routing '{}' -> {} on '{}' ({})",
+                    target_model_id, srv.label, node.name, url
+                );
+                if let Ok(upstream) = state.http.post(&url).json(&payload).send().await {
+                    if !upstream.status().is_server_error() {
+                        let status = StatusCode::from_u16(upstream.status().as_u16())
+                            .unwrap_or(StatusCode::OK);
+                        let content_type = upstream
+                            .headers()
+                            .get("content-type")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("application/json")
+                            .to_string();
+                        let body = Body::from_stream(upstream.bytes_stream());
+                        let mut builder = Response::builder()
+                            .status(status)
+                            .header("Content-Type", content_type)
+                            .header("X-Locail-Node", format!("{} ({})", node.name, srv.label));
+                        if !distilled_header.is_empty() {
+                            builder = builder.header("X-Locail-Distilled", distilled_header);
+                        }
+                        return Ok(builder.body(body).unwrap());
+                    }
+                }
             }
         }
     }

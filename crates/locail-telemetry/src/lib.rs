@@ -1,4 +1,9 @@
-use locail_core::{DetectedAgent, GpuDevice, MeshConfig, NodeInfo, NodeStatus, MDNS_SERVICE_TYPE};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use locail_core::classify_nvidia_capabilities;
+use locail_core::{
+    sort_models_for_formats, DetectedAgent, DiscoveredServer, GpuDevice, MeshConfig, NodeInfo,
+    NodeStatus, MDNS_SERVICE_TYPE,
+};
 use anyhow::Result;
 use chrono::Utc;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -204,6 +209,7 @@ pub fn sample_local_node_with_pids(
         priority_weight: config.node.priority_weight,
         rpc_worker_running,
         rpc_port: config.llm.rpc_port,
+        discovered_servers: Vec::new(),
         updated_at: Utc::now(),
     }
 }
@@ -274,16 +280,36 @@ pub fn spawn_background_loops(registry: PeerRegistry, config: MeshConfig) {
         let interval = Duration::from_secs(cfg_local.telemetry.poll_interval_secs.max(1));
 
         loop {
-            let llm_ok = check_llm_health(&client, &cfg_local.llm.local_endpoint).await;
             let owned = reg_local.owned_pids_snapshot().await;
             let rpc_active = *reg_local.rpc_worker_active.read().await;
-            let info = sample_local_node_with_pids(
+            let mut info = sample_local_node_with_pids(
                 &reg_local.local_node_id,
                 &cfg_local,
-                llm_ok,
+                false,
                 rpc_active,
                 &owned,
             );
+            let preferred_formats: Vec<String> = info
+                .gpus
+                .first()
+                .map(|g| g.preferred_formats.clone())
+                .unwrap_or_else(|| vec!["gguf".into()]);
+            let servers = probe_local_servers(
+                &client,
+                &cfg_local.llm.local_endpoint,
+                &preferred_formats,
+            )
+            .await;
+            let locail_live = servers.iter().any(|s| s.id == "locail");
+            if locail_live {
+                info.llm_reachable = true;
+            } else if let Some(first) = servers.first() {
+                info.llm_reachable = true;
+                info.llm_endpoint = Some(first.endpoint.clone());
+            } else {
+                info.llm_reachable = check_llm_health(&client, &cfg_local.llm.local_endpoint).await;
+            }
+            info.discovered_servers = servers;
             *reg_local.local.write().await = info;
             tokio::time::sleep(interval).await;
         }
@@ -362,6 +388,13 @@ pub fn spawn_background_loops(registry: PeerRegistry, config: MeshConfig) {
                                 &ep,
                                 peer_info.llm_endpoint.as_deref(),
                             );
+                            for srv in &mut peer_info.discovered_servers {
+                                if let Some(rewritten) =
+                                    normalize_peer_llm_endpoint(&ep, Some(&srv.endpoint))
+                                {
+                                    srv.endpoint = rewritten;
+                                }
+                            }
                             endpoint_to_node_id.insert(ep.clone(), nid.clone());
                             reachable_node_ids.insert(nid.clone());
                             reg_peers.peers.write().await.insert(nid, peer_info);
@@ -540,6 +573,74 @@ async fn run_mdns_loop(registry: PeerRegistry, config: MeshConfig) -> Result<()>
     }
 }
 
+async fn probe_local_servers(
+    client: &reqwest::Client,
+    local_llm_endpoint: &str,
+    preferred_formats: &[String],
+) -> Vec<DiscoveredServer> {
+    let candidates: Vec<(&str, &str, String)> = vec![
+        ("locail", "locAIl llama-server", local_llm_endpoint.trim_end_matches('/').to_string()),
+        ("unsloth", "Unsloth Studio", "http://127.0.0.1:8888".to_string()),
+        ("lmstudio", "LM Studio", "http://127.0.0.1:1234".to_string()),
+        ("ollama", "Ollama", "http://127.0.0.1:11434".to_string()),
+        ("mlx", "MLX / vLLM Server", "http://127.0.0.1:8000".to_string()),
+        ("jan", "Jan Local Server", "http://127.0.0.1:1337".to_string()),
+    ];
+
+    let futs = candidates.into_iter().map(|(id, label, ep)| {
+        let c = client.clone();
+        let fmts = preferred_formats.to_vec();
+        async move {
+            if ep.is_empty() {
+                return None;
+            }
+            let models_url = format!("{}/v1/models", ep);
+            if let Ok(resp) = c.get(&models_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        let mut models = Vec::new();
+                        let mut loaded_models = Vec::new();
+                        if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+                            for item in arr {
+                                if let Some(mid) = item.get("id").and_then(|v| v.as_str()) {
+                                    models.push(mid.to_string());
+                                    if item.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                        loaded_models.push(mid.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        sort_models_for_formats(&mut models, &fmts);
+                        return Some(DiscoveredServer {
+                            id: id.to_string(),
+                            label: label.to_string(),
+                            endpoint: ep,
+                            models,
+                            loaded_models,
+                        });
+                    }
+                }
+            }
+            if id == "locail" && check_llm_health(&c, &ep).await {
+                return Some(DiscoveredServer {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    endpoint: ep,
+                    models: Vec::new(),
+                    loaded_models: Vec::new(),
+                });
+            }
+            None
+        }
+    });
+
+    futures_util::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
 async fn check_llm_health(client: &reqwest::Client, endpoint: &str) -> bool {
     if endpoint.trim().is_empty() {
         return false;
@@ -613,6 +714,11 @@ fn detect_gpus(
             utilization_pct: 0,
             external_busy,
             busy_reason,
+            compute_capability: Some("apple-metal".to_string()),
+            preferred_formats: vec!["mlx".into(), "splash".into(), "gguf".into()],
+            supports_nvfp4: false,
+            supports_fp8: false,
+            supports_mlx: cfg!(target_arch = "aarch64"),
         }];
     }
 
@@ -631,6 +737,11 @@ fn detect_gpus(
             } else {
                 None
             },
+            compute_capability: None,
+            preferred_formats: vec!["gguf".into()],
+            supports_nvfp4: false,
+            supports_fp8: false,
+            supports_mlx: false,
         }]
     }
 }
@@ -724,6 +835,21 @@ fn detect_nvidia_nvml(
                 (false, None)
             };
 
+            let cc = dev.cuda_compute_capability().ok();
+            let (compute_capability, preferred_formats, supports_nvfp4, supports_fp8) =
+                match cc {
+                    Some(c) => {
+                        let (fmts, nvfp4, fp8) = classify_nvidia_capabilities(c.major, c.minor);
+                        (
+                            Some(format!("{}.{}", c.major, c.minor)),
+                            fmts,
+                            nvfp4,
+                            fp8,
+                        )
+                    }
+                    None => (None, vec!["gguf".into()], false, false),
+                };
+
             devices.push(GpuDevice {
                 name,
                 vendor: "nvidia".to_string(),
@@ -732,6 +858,11 @@ fn detect_nvidia_nvml(
                 utilization_pct: util_pct,
                 external_busy,
                 busy_reason,
+                compute_capability,
+                preferred_formats,
+                supports_nvfp4,
+                supports_fp8,
+                supports_mlx: false,
             });
         }
     }
@@ -804,6 +935,11 @@ fn detect_amd_rocm(busy_util_threshold: u32, min_free_vram_gb: f64) -> Option<Ve
             utilization_pct: util_pct,
             external_busy,
             busy_reason,
+            compute_capability: Some("rocm".to_string()),
+            preferred_formats: vec!["gguf".into(), "fp8".into(), "awq".into()],
+            supports_nvfp4: false,
+            supports_fp8: false,
+            supports_mlx: false,
         });
     }
     Some(devices)
@@ -837,7 +973,10 @@ pub fn detect_installed_agents(config: &MeshConfig) -> Vec<DetectedAgent> {
         ("aider", "Aider CLI", "cli", "aider", true),
         ("openclaw", "OpenClaw", "cli", "openclaw", false),
         ("ollama", "Ollama", "local_server", "ollama", false),
-        ("lms", "LM Studio", "local_server", "lms", false),
+        ("lms", "LM Studio CLI", "local_server", "lms", false),
+        ("unsloth", "Unsloth CLI", "local_server", "unsloth", false),
+        ("mlx-lm", "MLX-LM Server", "local_server", "mlx_lm.server", false),
+        ("vllm", "vLLM Server", "local_server", "vllm", false),
     ];
 
     for (id, label, kind, bin, runnable) in candidates {
@@ -858,8 +997,10 @@ pub fn detect_installed_agents(config: &MeshConfig) -> Vec<DetectedAgent> {
             ("claude-desktop", "Claude Desktop App", "/Applications/Claude.app"),
             ("antigravity-app", "Antigravity App", "/Applications/Antigravity.app"),
             ("lmstudio-app", "LM Studio App", "/Applications/LM Studio.app"),
+            ("unsloth-app", "Unsloth Studio", "/Applications/Unsloth.app"),
             ("cursor-app", "Cursor App", "/Applications/Cursor.app"),
             ("ollama-app", "Ollama App", "/Applications/Ollama.app"),
+            ("jan-app", "Jan App", "/Applications/Jan.app"),
         ];
         for (id, label, path) in apps {
             if std::path::Path::new(path).exists() {
@@ -870,6 +1011,68 @@ pub fn detect_installed_agents(config: &MeshConfig) -> Vec<DetectedAgent> {
                     binary_or_path: path.to_string(),
                     runnable_via_chat: false,
                 });
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let unsloth_dir = std::path::PathBuf::from(&home).join(".unsloth");
+            if unsloth_dir.is_dir() && !found.iter().any(|a| a.id == "unsloth-app") {
+                found.push(DetectedAgent {
+                    id: "unsloth-app".to_string(),
+                    label: "Unsloth Studio".to_string(),
+                    kind: "desktop_app".to_string(),
+                    binary_or_path: unsloth_dir.display().to_string(),
+                    runnable_via_chat: false,
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let user_prof = std::env::var("USERPROFILE").unwrap_or_default();
+        let win_apps = [
+            ("lmstudio-app", "LM Studio", format!("{}\\Programs\\LM Studio", local_app)),
+            ("lmstudio-home", "LM Studio", format!("{}\\.lmstudio", user_prof)),
+            ("unsloth-app", "Unsloth Studio", format!("{}\\Programs\\Unsloth", local_app)),
+            ("unsloth-home", "Unsloth Studio", format!("{}\\.unsloth", user_prof)),
+            ("ollama-app", "Ollama", format!("{}\\Programs\\Ollama\\ollama.exe", local_app)),
+            ("antigravity-app", "Antigravity App", format!("{}\\Programs\\Antigravity", local_app)),
+            ("cursor-app", "Cursor App", format!("{}\\Programs\\cursor", local_app)),
+            ("claude-desktop", "Claude Desktop", format!("{}\\AnthropicClaude", local_app)),
+        ];
+        let mut seen_labels = std::collections::HashSet::new();
+        for (id, label, path) in win_apps {
+            if !path.is_empty() && std::path::Path::new(&path).exists() && seen_labels.insert(label) {
+                found.push(DetectedAgent {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    kind: "desktop_app".to_string(),
+                    binary_or_path: path,
+                    runnable_via_chat: false,
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let linux_dirs = [
+                ("unsloth-app", "Unsloth Studio", format!("{}/.unsloth", home)),
+                ("lmstudio-app", "LM Studio", format!("{}/.lmstudio", home)),
+                ("ollama-app", "Ollama", format!("{}/.ollama", home)),
+            ];
+            for (id, label, path) in linux_dirs {
+                if std::path::Path::new(&path).exists() && !found.iter().any(|a| a.label == label) {
+                    found.push(DetectedAgent {
+                        id: id.to_string(),
+                        label: label.to_string(),
+                        kind: "desktop_app".to_string(),
+                        binary_or_path: path,
+                        runnable_via_chat: false,
+                    });
+                }
             }
         }
     }

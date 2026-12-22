@@ -21,6 +21,145 @@ pub struct SyncManifest {
     pub total_bytes: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalModelEntry {
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub format: String, // "mlx" | "splash" | "nvfp4" | "fp8" | "gguf" | "safetensors"
+    pub source: String, // "lmstudio" | "unsloth" | "hf-cache"
+    pub runnable_via_llama: bool,
+}
+
+/// Discovers existing local models in LM Studio and Unsloth directories read-only
+/// (never modified or deleted by locAIl GC).
+pub fn discover_external_models() -> Vec<ExternalModelEntry> {
+    let mut results = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+
+    if let Some(home) = dirs::home_dir() {
+        let roots = [
+            (home.join(".lmstudio/models"), "lmstudio"),
+            (home.join(".cache/lm-studio/models"), "lmstudio"),
+            (home.join(".unsloth"), "unsloth"),
+        ];
+        for (dir, source) in &roots {
+            for entry in scan_external_models_in_dir(dir, source) {
+                if seen_paths.insert(entry.path.clone()) {
+                    results.push(entry);
+                }
+            }
+        }
+    }
+
+    results.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    results
+}
+
+/// Scans `root` read-only for `.gguf` weights and MLX/Splash/NVFP4/FP8 model directories.
+pub fn scan_external_models_in_dir(root: &Path, source: &str) -> Vec<ExternalModelEntry> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    let mut seen_dirs = std::collections::HashSet::new();
+    const MIN_GGUF_BYTES: u64 = 50 * 1024 * 1024;
+
+    for entry in WalkDir::new(root).max_depth(5).into_iter().flatten() {
+        let p = entry.path();
+        let path_str = p.to_string_lossy();
+        if path_str.contains("/.staging/")
+            || path_str.contains("\\.staging\\")
+            || path_str.contains("/llama.cpp/")
+            || path_str.contains("\\llama.cpp\\")
+        {
+            continue;
+        }
+
+        if p.is_file() {
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = fname.to_lowercase();
+            if lower.ends_with(".gguf")
+                && !lower.contains("mmproj")
+                && !lower.starts_with("ggml-vocab")
+                && !lower.ends_with(".part")
+            {
+                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if size_bytes >= MIN_GGUF_BYTES {
+                    entries.push(ExternalModelEntry {
+                        name: fname.to_string(),
+                        path: p.display().to_string(),
+                        size_bytes,
+                        format: "gguf".to_string(),
+                        source: source.to_string(),
+                        runnable_via_llama: true,
+                    });
+                }
+            } else if fname == "config.json" {
+                if let Some(model_dir) = p.parent() {
+                    if !seen_dirs.insert(model_dir.to_path_buf()) {
+                        continue;
+                    }
+                    let mut total_bytes = 0u64;
+                    let mut has_weights = false;
+                    if let Ok(rd) = std::fs::read_dir(model_dir) {
+                        for f in rd.flatten() {
+                            let fp = f.path();
+                            if fp.is_file() {
+                                let sz = f.metadata().map(|m| m.len()).unwrap_or(0);
+                                total_bytes += sz;
+                                if let Some(ext) = fp.extension().and_then(|e| e.to_str()) {
+                                    if matches!(ext, "safetensors" | "npz") {
+                                        has_weights = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if has_weights {
+                        let dir_name = model_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("model")
+                            .to_string();
+                        let display_name = model_dir
+                            .parent()
+                            .and_then(|par| par.file_name())
+                            .and_then(|n| n.to_str())
+                            .filter(|org| *org != "models" && !org.starts_with('.'))
+                            .map(|org| format!("{}/{}", org, dir_name))
+                            .unwrap_or_else(|| dir_name.clone());
+                        let lower_name = display_name.to_lowercase();
+                        let format = if lower_name.contains("splash") {
+                            "splash"
+                        } else if lower_name.contains("nvfp4") {
+                            "nvfp4"
+                        } else if lower_name.contains("fp8") {
+                            "fp8"
+                        } else if lower_name.contains("mlx") || cfg!(target_os = "macos") {
+                            "mlx"
+                        } else {
+                            "safetensors"
+                        };
+                        entries.push(ExternalModelEntry {
+                            name: display_name,
+                            path: model_dir.display().to_string(),
+                            size_bytes: total_bytes,
+                            format: format.to_string(),
+                            source: source.to_string(),
+                            runnable_via_llama: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    entries
+}
+
 /// Computes streaming BLAKE3 hash of a file (handles 40GB GGUF weights with constant RAM).
 pub fn hash_file_blake3(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path)
@@ -381,6 +520,27 @@ mod tests {
 
         let m2 = build_models_manifest(&tmp).unwrap();
         assert_eq!(m2.files[0].blake3, m1.files[0].blake3);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scans_external_lmstudio_and_unsloth_models_skipping_vocabs_and_mmproj() {
+        let tmp = std::env::temp_dir().join(format!("locail-ext-{}", std::process::id()));
+        let splash_dir = tmp.join("Duckets/Qwen4-35B-A3B-Splash-4bit");
+        let _ = std::fs::create_dir_all(&splash_dir);
+        std::fs::write(splash_dir.join("config.json"), b"{}").unwrap();
+        std::fs::write(splash_dir.join("model.safetensors"), b"weights").unwrap();
+
+        let gguf_dir = tmp.join("org/model");
+        let _ = std::fs::create_dir_all(&gguf_dir);
+        std::fs::write(gguf_dir.join("mmproj-f16.gguf"), b"mmproj").unwrap();
+        std::fs::write(gguf_dir.join("ggml-vocab-llama.gguf"), b"vocab").unwrap();
+
+        let found = scan_external_models_in_dir(&tmp, "lmstudio");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].format, "splash");
+        assert_eq!(found[0].name, "Duckets/Qwen4-35B-A3B-Splash-4bit");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
