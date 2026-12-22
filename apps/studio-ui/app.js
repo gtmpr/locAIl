@@ -738,7 +738,7 @@ async function sendMessage() {
           workspace: activeWorkspace,
           model,
           max_steps: 6,
-          auto_escalate_frontier: true,
+          auto_escalate_frontier: false,
           permission_mode: permMode
         })
       });

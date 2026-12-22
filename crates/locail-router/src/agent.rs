@@ -228,20 +228,43 @@ pub async fn run_autonomous_agent_with_events(
             let id_ok = explicit_server_id
                 .as_deref()
                 .map(|sid| sid == srv.id)
-                .unwrap_or(false);
-            if id_ok && srv.models.iter().any(|m| m == &target_model_id) {
+                .unwrap_or(true);
+            if !id_ok {
+                continue;
+            }
+            if let Some(matched) = srv.models.iter().find(|m| {
+                *m == &target_model_id
+                    || m.eq_ignore_ascii_case(&target_model_id)
+                    || m.rsplit('/').next().map(|s| s.eq_ignore_ascii_case(&target_model_id)).unwrap_or(false)
+            }) {
                 live_runtime_target = Some((
                     format!("{} ({})", node.name, srv.label),
                     format!("{}/v1/chat/completions", srv.endpoint.trim_end_matches('/')),
-                    target_model_id.clone(),
+                    matched.clone(),
                 ));
                 break 'outer;
+            }
+            // If user selected a generic alias (e.g. coder-fast) and this server has a model loaded, prefer it
+            if explicit_server_id.is_none() {
+                if let Some(loaded) = srv.loaded_models.first() {
+                    live_runtime_target = Some((
+                        format!("{} ({})", node.name, srv.label),
+                        format!("{}/v1/chat/completions", srv.endpoint.trim_end_matches('/')),
+                        loaded.clone(),
+                    ));
+                    break 'outer;
+                }
             }
         }
     }
 
     let (routed_name, llm_url, resolved_model) = if let Some(rt) = live_runtime_target {
         rt
+    } else if explicit_server_id.is_some() {
+        anyhow::bail!(
+            "Selected local runtime model '{}' is not currently reachable on any node. Make sure Unsloth / LM Studio / Ollama is running and loaded.",
+            req.model
+        );
     } else {
         let target_node = registry
             .best_idle_llm_node(Some(&req.model))
