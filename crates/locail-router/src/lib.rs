@@ -235,6 +235,12 @@ pub struct BrowseFsQuery {
     pub path: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct CreateDirRequest {
+    pub parent: String,
+    pub name: String,
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(serve_dashboard))
@@ -268,6 +274,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/folders/pick", post(post_pick_folder))
         .route("/api/folders/remove", post(post_remove_folder))
         .route("/api/fs/browse", get(get_fs_browse))
+        .route("/api/fs/mkdir", post(post_fs_mkdir))
         .route("/api/workspace/tree", get(get_workspace_tree))
         .route("/api/workspace/file", get(get_workspace_file))
         .route("/api/workspace/apply", post(post_workspace_apply))
@@ -1699,6 +1706,54 @@ async fn post_pick_folder(
     })))
 }
 
+async fn post_fs_mkdir(
+    Json(req): Json<CreateDirRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let parent = PathBuf::from(req.parent.trim());
+    if !parent.is_dir() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Parent is not a directory: {}", parent.display()),
+        ));
+    }
+    let name = req.name.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid folder name (cannot be empty or contain slashes)".into(),
+        ));
+    }
+    let target = parent.join(name);
+    if target.exists() {
+        if target.is_dir() {
+            return Ok(Json(json!({
+                "ok": true,
+                "existed": true,
+                "name": name,
+                "path": target.display().to_string()
+            })));
+        }
+        return Err((
+            StatusCode::CONFLICT,
+            format!("A file named '{}' already exists here", name),
+        ));
+    }
+    tokio::fs::create_dir_all(&target)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "existed": false,
+        "name": name,
+        "path": target.display().to_string()
+    })))
+}
+
 async fn get_fs_browse(Query(q): Query<BrowseFsQuery>) -> Result<Json<Value>, (StatusCode, String)> {
     let target = q
         .path
@@ -2358,6 +2413,18 @@ mod e2e_tests {
             .unwrap();
         assert_eq!(browse["current"].as_str().unwrap(), tmp.display().to_string());
         assert!(browse["directories"].is_array());
+
+        let mkdir_res: Value = client
+            .post(format!("{}/api/fs/mkdir", base))
+            .json(&json!({ "parent": tmp.display().to_string(), "name": "new-project" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mkdir_res["ok"], true);
+        assert!(tmp.join("new-project").is_dir());
 
         let grant: Value = client
             .post(format!("{}/api/folders", base))

@@ -16,7 +16,7 @@
         </div>
         <div>
           <div class="brand-name">locAIl Studio</div>
-          <div class="brand-sub" id="appVersion">v0.12.0 · MIT</div>
+          <div class="brand-sub" id="appVersion">v0.12.1 · MIT</div>
         </div>
       </div>
 
@@ -422,9 +422,17 @@
       <div id="fbDirList" style="max-height:280px;overflow-y:auto;border:1px solid var(--border);border-radius:9px;padding:6px;background:#080b10;margin-bottom:12px;">
         Loading folders...
       </div>
-      <div class="row" style="justify-content:flex-end;">
-        <button class="btn-ghost" onclick="closeFolderBrowser()">Cancel</button>
-        <button class="btn-primary" onclick="grantBrowsedFolder()">Grant This Folder</button>
+      <div id="fbNewFolderRow" class="search-row" style="display:none;margin-bottom:10px;">
+        <input id="fbNewFolderName" placeholder="New folder name (e.g. my-project)" onkeydown="if(event.key==='Enter')createNewFolder()" />
+        <button class="btn-primary btn-sm" onclick="createNewFolder()">Create</button>
+        <button class="btn-ghost btn-sm" onclick="toggleNewFolderInput(false)">Cancel</button>
+      </div>
+      <div class="row" style="justify-content:space-between;">
+        <button class="btn-sm" onclick="toggleNewFolderInput(true)">+ New Folder</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn-ghost" onclick="closeFolderBrowser()">Cancel</button>
+          <button class="btn-primary" onclick="grantBrowsedFolder()">Grant This Folder</button>
+        </div>
       </div>
     </div>
   </div>

@@ -300,7 +300,36 @@ async function pickNativeFolder(selectInChat) {
 }
 
 function closeFolderBrowser() {
+  toggleNewFolderInput(false);
   document.getElementById('folderBrowserModal').style.display = 'none';
+}
+
+function toggleNewFolderInput(show) {
+  const row = document.getElementById('fbNewFolderRow');
+  const inp = document.getElementById('fbNewFolderName');
+  if (!row || !inp) return;
+  row.style.display = show ? 'flex' : 'none';
+  if (show) {
+    inp.value = '';
+    inp.focus();
+  }
+}
+
+async function createNewFolder() {
+  if (!fbCurrent) return;
+  const inp = document.getElementById('fbNewFolderName');
+  const name = (inp ? inp.value : '').trim();
+  if (!name) return toast('Enter a folder name.', 'err');
+  const r = await fetch('/api/fs/mkdir', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ parent: fbCurrent, name })
+  });
+  if (!r.ok) return toast('Could not create folder: ' + await r.text(), 'err');
+  const d = await r.json();
+  toggleNewFolderInput(false);
+  await browseDir(d.path);
+  toast((d.existed ? 'Opened existing folder: ' : 'Created folder: ') + d.name);
 }
 
 async function browseDir(path) {
