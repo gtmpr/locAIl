@@ -41,6 +41,22 @@ Most local AI tools either run on **one machine** (LM Studio, Unsloth Studio, Ol
 | **LM Studio / Unsloth / Ollama** | Single-machine local inference & model UX | Single-node only — no automatic multi-PC routing, gaming eviction, or cross-machine dispatch |
 | **`locAIl`** | **Personal multi-GPU smart router + task-parallel dispatch + ephemeral agent sandboxes** | Layer splitting (`--rpc`) is kept opt-in for wired/10GbE oversized models |
 
+### Honest Gap Analysis
+
+**What they have that `locAIl` doesn't:**
+- **`exo` / `distributed-llama` / `Petals`:** Polished multi-Mac Thunderbolt/RDMA layer & tensor sharding for single 70B–400B+ models, plus larger communities.
+- **`vLLM` + `Ray` / `LiteLLM`:** Production-grade EWMA `tok/s` & TTFT tracking, continuous batching, queuing, retries, API key auth, and observability dashboards.
+- **LM Studio / Unsloth Studio / Ollama:** Mature single-machine engines (native MLX/Splash/Flash-Attention), polished model UX, and authenticated remote servers (e.g., LM Studio Bearer token support is not yet in `locAIl`).
+- **Claude Code / Antigravity / Codex / OpenCode:** Deeper autonomous multi-file refactoring, automatic parallel subagent decomposition, richer diff/review UIs, and tighter IDE/terminal integration.
+- **Remaining platform polish:** OS login service (`launchd` / Task Scheduler / `systemd`), Wake-on-LAN / Sleep controls, system tray wrapper, Windows Radeon (Vulkan/WMI) telemetry, and LAN-subnet preference over Tailscale relay for `--rpc`.
+
+**What `locAIl` has that they don't:**
+- **Gaming-aware heterogeneous mesh (Mac + Windows RTX 4090/3090 + Linux):** Zero-config mDNS + Tailscale discovery, live VRAM telemetry, automatic VRAM eviction the moment a game launches, and instant fallback to another idle device.
+- **Task-parallel multi-node dispatch (`POST /api/mesh/dispatch`):** Work-stealing queue across *different* backends (`Unsloth` on Mac + `llama-server` on 4090, etc.) with zero per-token network overhead (**161.96 tok/s aggregate, 3.02× faster** than Mac alone).
+- **Zero-clutter 4-zone architecture & Zone 3 ephemeral sandboxes:** Delete-after-use test/agent sandboxes, file checkpoints with one-click Undo, and enforced `os_reserve_gb` (default `8 GB`) across macOS, Windows, and Linux.
+- **One ~10 MB Rust binary + unified OpenAI `/v1` & MCP gateway:** Bridges local GPUs, discovered runtimes, installed CLIs (`claude`, `agy`, `opencode`), and stdio MCP servers — no Python, Docker, or YAML setup.
+- **Local learning & distillation loop (`Learn & Coach`):** Drafts reusable `SKILL.md` skills from local sessions, injects saved best Q&As (`Teach Local AI`) into local GPU prompts, and generates ephemeral Zone 3 Unsloth QLoRA scripts.
+
 ---
 
 ## Status: What's Done (v0.15.1 — locAIl Studio)
