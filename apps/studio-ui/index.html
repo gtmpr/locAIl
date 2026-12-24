@@ -16,7 +16,7 @@
         </div>
         <div>
           <div class="brand-name">locAIl Studio</div>
-          <div class="brand-sub" id="appVersion">v0.15.1 · MIT</div>
+          <div class="brand-sub" id="appVersion">v0.15.2 · MIT</div>
         </div>
       </div>
 
@@ -132,10 +132,18 @@
 
             <div class="composer-wrap">
               <div id="setupPromptBanner" class="setup-banner" style="display:none;"></div>
+              <div id="agentSuggestBanner" class="setup-banner" style="display:none;align-items:center;justify-content:space-between;gap:10px;">
+                <span class="meta">Looks like you want to build or edit files. Switch to <b>Autonomous Agent</b> to create files &amp; run tests in a Zone 3 sandbox?</span>
+                <div style="display:flex;gap:6px;flex-shrink:0;">
+                  <button class="btn-sm btn-primary" onclick="switchToAgentFromBanner()">Switch to Agent</button>
+                  <button class="btn-sm btn-ghost" onclick="dismissAgentSuggest()">Dismiss</button>
+                </div>
+              </div>
               <div id="attachedContextBar" class="attached-bar" style="display:none;"></div>
               <div class="composer">
-                <textarea id="chatInput" placeholder="Message locAIl... (⌘/Ctrl + Enter to send)" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter')sendMessage()"></textarea>
+                <textarea id="chatInput" placeholder="Message locAIl... (⌘/Ctrl + Enter to send)" oninput="checkAgentSuggestion()" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter')sendMessage()"></textarea>
                 <button id="sendBtn" class="btn-primary send-btn" onclick="sendMessage()">Send</button>
+                <button id="stopBtn" class="btn-danger send-btn" style="display:none;" onclick="stopGeneration()">Stop</button>
               </div>
             </div>
           </div>

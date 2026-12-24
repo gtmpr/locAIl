@@ -7,6 +7,52 @@ let currentPreviewFile = null;
 let attachedContext = null;
 let chatMode = 'chat';
 let pendingApplyCodeId = null;
+let activeRequestController = null;
+let agentSuggestDismissed = false;
+
+function setStreamingState(running) {
+  const sendBtn = document.getElementById('sendBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  if (sendBtn) sendBtn.style.display = running ? 'none' : '';
+  if (stopBtn) stopBtn.style.display = running ? '' : 'none';
+}
+
+function stopGeneration() {
+  if (activeRequestController) {
+    activeRequestController.abort();
+    activeRequestController = null;
+  }
+  setStreamingState(false);
+  toast('Stopped generation.');
+}
+
+const CREATE_INTENT_RE = /\b(create|build|make|scaffold|generate|implement|refactor|fix|set up|setup|write\s+(a|an|the)?\s*(script|file|app|game|server|test|page|component|module|api|bot|cli|site|website|project)|run\s+tests)\b/i;
+
+function checkAgentSuggestion() {
+  const banner = document.getElementById('agentSuggestBanner');
+  if (!banner) return;
+  const val = (document.getElementById('chatInput')?.value || '').trim();
+  const shouldShow = chatMode === 'chat' && !agentSuggestDismissed && val.length >= 12 && CREATE_INTENT_RE.test(val);
+  banner.style.display = shouldShow ? 'flex' : 'none';
+}
+
+function dismissAgentSuggest() {
+  agentSuggestDismissed = true;
+  const banner = document.getElementById('agentSuggestBanner');
+  if (banner) banner.style.display = 'none';
+}
+
+function switchToAgentFromBanner() {
+  setChatMode('agent');
+  const banner = document.getElementById('agentSuggestBanner');
+  if (banner) banner.style.display = 'none';
+  if (!document.getElementById('chatWorkspace')?.value) {
+    toast('Now choose a project folder on the top right before sending.', 'ok');
+  } else {
+    toast('Switched to Autonomous Agent mode.');
+  }
+  document.getElementById('chatInput')?.focus();
+}
 
 function toast(msg, kind = 'ok') {
   const stack = document.getElementById('toastStack');
@@ -30,6 +76,13 @@ function setChatMode(mode) {
   document.getElementById('modeAgentBtn').classList.toggle('active', mode === 'agent');
   const permSel = document.getElementById('agentPermissionMode');
   if (permSel) permSel.style.display = mode === 'agent' ? '' : 'none';
+  if (mode === 'agent') {
+    const b = document.getElementById('agentSuggestBanner');
+    if (b) b.style.display = 'none';
+  } else {
+    agentSuggestDismissed = false;
+    checkAgentSuggestion();
+  }
   updateChatReadiness();
 }
 
@@ -702,6 +755,8 @@ async function sendMessage() {
   const raw = input.value.trim();
   if (!raw) return;
   input.value = '';
+  const sb = document.getElementById('agentSuggestBanner');
+  if (sb) sb.style.display = 'none';
   const model = document.getElementById('chatModel').value;
   const activeWorkspace = document.getElementById('chatWorkspace').value || null;
 
@@ -729,10 +784,13 @@ async function sendMessage() {
     const renderStepHtml = (s) =>
       `<details style="margin:6px 0;"><summary class="meta" style="cursor:pointer;"><b>Step ${s.step}:</b> <code>${escapeHtml(s.tool)}</code> ${escapeHtml(JSON.stringify(s.args))}</summary><pre class="code-box" style="margin-top:4px;">${escapeHtml(s.output_preview)}</pre></details>`;
 
+    activeRequestController = new AbortController();
+    setStreamingState(true);
     try {
       const resp = await fetch('/api/agent/run-stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: activeRequestController.signal,
         body: JSON.stringify({
           goal: raw,
           workspace: activeWorkspace,
@@ -831,7 +889,14 @@ async function sendMessage() {
       }
       chatHistory.push({ role: 'user', content: raw }, { role: 'assistant', content: res.summary });
     } catch (e) {
-      bodyEl.innerHTML = `<span style="color:var(--red)">${escapeHtml(String(e))}</span>`;
+      if (e && e.name === 'AbortError') {
+        bodyEl.insertAdjacentHTML('beforeend', `<div class="meta" style="margin-top:6px;color:var(--amber);">Stopped by user.</div>`);
+      } else {
+        bodyEl.innerHTML = `<span style="color:var(--red)">${escapeHtml(String(e))}</span>`;
+      }
+    } finally {
+      activeRequestController = null;
+      setStreamingState(false);
     }
     log.scrollTop = log.scrollHeight;
     return;
@@ -858,10 +923,13 @@ async function sendMessage() {
   const useStream = !isDetectedCliModel(model);
   const t0 = performance.now();
 
+  activeRequestController = new AbortController();
+  setStreamingState(true);
   try {
     const resp = await fetch('/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: activeRequestController.signal,
       body: JSON.stringify({ model, messages: chatHistory, stream: useStream, workspace: activeWorkspace })
     });
     const routedNode = resp.headers.get('X-Locail-Node') || model;
@@ -984,7 +1052,14 @@ async function sendMessage() {
       );
     }
   } catch (e) {
-    bodyEl.innerHTML = `<span style="color:var(--red)">${escapeHtml(String(e))}</span>`;
+    if (e && e.name === 'AbortError') {
+      bodyEl.insertAdjacentHTML('beforeend', `<div class="meta" style="margin-top:6px;color:var(--amber);">Stopped by user.</div>`);
+    } else {
+      bodyEl.innerHTML = `<span style="color:var(--red)">${escapeHtml(String(e))}</span>`;
+    }
+  } finally {
+    activeRequestController = null;
+    setStreamingState(false);
   }
   log.scrollTop = log.scrollHeight;
 }
