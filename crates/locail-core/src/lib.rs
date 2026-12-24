@@ -202,8 +202,12 @@ pub struct TelemetrySection {
     pub poll_interval_secs: u64,
     #[serde(default = "default_busy_util")]
     pub busy_gpu_util_threshold_pct: u32,
+    /// Minimum free VRAM (GB) required to treat a GPU as IDLE.
     #[serde(default = "default_min_vram")]
     pub min_free_vram_gb: f64,
+    /// System RAM (GB) strictly reserved for the OS across macOS, Windows, and Linux.
+    #[serde(default = "default_os_reserve_gb")]
+    pub os_reserve_gb: f64,
     /// Automatically stop supervised llama-server / rpc-server when external gaming/work makes this node BUSY.
     #[serde(default = "default_true")]
     pub auto_evict_llm_on_busy: bool,
@@ -215,6 +219,7 @@ impl Default for TelemetrySection {
             poll_interval_secs: default_poll_secs(),
             busy_gpu_util_threshold_pct: default_busy_util(),
             min_free_vram_gb: default_min_vram(),
+            os_reserve_gb: default_os_reserve_gb(),
             auto_evict_llm_on_busy: true,
         }
     }
@@ -423,6 +428,46 @@ fn default_busy_util() -> u32 {
 fn default_min_vram() -> f64 {
     6.0
 }
+fn default_os_reserve_gb() -> f64 {
+    8.0
+}
+
+/// Validates that launching a model leaves at least `os_reserve_gb` of system RAM free
+/// across macOS, Windows, and Linux (both discrete GPU and CPU/unified-memory hosts).
+pub fn check_os_memory_guard(
+    model_size_gb: f64,
+    free_ram_gb: f64,
+    free_vram_gb: f64,
+    has_discrete_gpu: bool,
+    os_reserve_gb: f64,
+) -> Result<(), String> {
+    let reserve = os_reserve_gb.max(0.0);
+    if reserve <= 0.0 {
+        return Ok(());
+    }
+    let usable_ram = (free_ram_gb - reserve).max(0.0);
+    if has_discrete_gpu {
+        if free_ram_gb < reserve {
+            return Err(format!(
+                "Blocked by OS memory reserve: only {:.1} GB free RAM (< {:.1} GB reserved for OS). Close apps or lower `telemetry.os_reserve_gb`.",
+                free_ram_gb, reserve
+            ));
+        }
+        let total_safe = free_vram_gb + usable_ram;
+        if model_size_gb > total_safe {
+            return Err(format!(
+                "Blocked by OS memory reserve: model (~{:.1} GB) exceeds safe budget ({:.1} GB free VRAM + {:.1} GB usable RAM after {:.1} GB OS reserve).",
+                model_size_gb, free_vram_gb, usable_ram, reserve
+            ));
+        }
+    } else if model_size_gb > usable_ram {
+        return Err(format!(
+            "Blocked by OS memory reserve: model (~{:.1} GB) exceeds usable RAM ({:.1} GB free - {:.1} GB OS reserve = {:.1} GB usable).",
+            model_size_gb, free_ram_gb, reserve, usable_ram
+        ));
+    }
+    Ok(())
+}
 fn default_llm_endpoint() -> String {
     "http://127.0.0.1:8080".to_string()
 }
@@ -539,6 +584,19 @@ mod tests {
 
         assert!(node_desktop_fast.routing_score() > node_laptop.routing_score());
         assert!(node_busy.routing_score() < 0.0);
+    }
+
+    #[test]
+    fn os_memory_guard_enforces_reserve_on_gpu_and_cpu() {
+        // CPU/Unified memory: 20 GB free, 8 GB reserve -> 12 GB usable
+        assert!(check_os_memory_guard(10.0, 20.0, 0.0, false, 8.0).is_ok());
+        assert!(check_os_memory_guard(14.0, 20.0, 0.0, false, 8.0).is_err());
+
+        // Discrete GPU: 16 GB free RAM (8 GB reserve -> 8 GB usable) + 18 GB free VRAM -> 26 GB safe
+        assert!(check_os_memory_guard(20.0, 16.0, 18.0, true, 8.0).is_ok());
+        assert!(check_os_memory_guard(30.0, 16.0, 18.0, true, 8.0).is_err());
+        // Already below OS RAM reserve
+        assert!(check_os_memory_guard(4.0, 6.0, 20.0, true, 8.0).is_err());
     }
 
     #[test]

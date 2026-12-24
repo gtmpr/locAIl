@@ -162,6 +162,7 @@ pub fn sample_local_node_with_pids(
         free_ram_gb,
         config.telemetry.busy_gpu_util_threshold_pct,
         config.telemetry.min_free_vram_gb,
+        config.telemetry.os_reserve_gb,
         owned_pids,
     );
 
@@ -674,6 +675,7 @@ fn detect_gpus(
     free_ram_gb: f64,
     busy_util_threshold: u32,
     min_free_vram_gb: f64,
+    os_reserve_gb: f64,
     owned_pids: &HashSet<u32>,
 ) -> Vec<GpuDevice> {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -699,9 +701,10 @@ fn detect_gpus(
     #[cfg(target_os = "macos")]
     {
         let chip = detect_apple_chip_name().unwrap_or_else(|| "Apple Silicon".to_string());
-        // macOS typically allows ~75% of unified memory to be wired for Metal GPU
-        let gpu_budget_gb = (total_ram_gb * 0.75 * 10.0).round() / 10.0;
-        let gpu_free_gb = (free_ram_gb.min(gpu_budget_gb) * 10.0).round() / 10.0;
+        // Reserve at least 25% of unified memory OR `os_reserve_gb`, whichever is larger
+        let reserve = os_reserve_gb.max(total_ram_gb * 0.25);
+        let gpu_budget_gb = ((total_ram_gb - reserve).max(0.0) * 10.0).round() / 10.0;
+        let gpu_free_gb = (((free_ram_gb - os_reserve_gb).max(0.0)).min(gpu_budget_gb) * 10.0).round() / 10.0;
         // On macOS, sysinfo::available_memory() fluctuates under active Metal/MLX/llama.cpp
         // allocations. When locAIl itself owns a running LLM/RPC process, never self-evict.
         let (external_busy, busy_reason) = if !owned_pids.is_empty() {
@@ -737,15 +740,24 @@ fn detect_gpus(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = owned_pids;
+        // Enforce the same OS memory reserve on Windows and Linux CPU/system-RAM hosts
+        let reserve = os_reserve_gb.max(0.0);
+        let safe_total_gb = ((total_ram_gb - reserve).max(0.0) * 10.0).round() / 10.0;
+        let safe_free_gb = ((free_ram_gb - reserve).max(0.0) * 10.0).round() / 10.0;
+        let is_low = free_ram_gb < reserve.max(min_free_vram_gb);
         vec![GpuDevice {
             name: "CPU / System Memory".to_string(),
             vendor: "cpu".to_string(),
-            total_vram_gb: total_ram_gb,
-            free_vram_gb: free_ram_gb,
+            total_vram_gb: safe_total_gb,
+            free_vram_gb: safe_free_gb,
             utilization_pct: 0,
-            external_busy: free_ram_gb < min_free_vram_gb,
-            busy_reason: if free_ram_gb < min_free_vram_gb {
-                Some(format!("Free RAM {:.1} GB below threshold", free_ram_gb))
+            external_busy: is_low,
+            busy_reason: if is_low {
+                Some(format!(
+                    "Free RAM {:.1} GB below OS reserve/threshold ({:.1} GB)",
+                    free_ram_gb,
+                    reserve.max(min_free_vram_gb)
+                ))
             } else {
                 None
             },

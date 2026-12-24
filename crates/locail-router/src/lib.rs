@@ -137,6 +137,9 @@ pub struct PoolStartRequest {
     pub ctx_size: u32,
     #[serde(default)]
     pub lora_path: Option<String>,
+    /// Bypass the OS memory reserve guard (`telemetry.os_reserve_gb`).
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1255,6 +1258,67 @@ async fn get_llm_status(State(state): State<AppState>) -> Json<Value> {
     Json(serde_json::to_value(st).unwrap_or_default())
 }
 
+fn estimate_model_size_gb(model_path: &std::path::Path) -> f64 {
+    let mut total_bytes = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
+    // Sum split GGUF shards when launching `*-00001-of-0000N.gguf`
+    if let (Some(parent), Some(fname)) = (
+        model_path.parent(),
+        model_path.file_name().and_then(|n| n.to_str()),
+    ) {
+        if let Some(pos) = fname.find("-00001-of-") {
+            let prefix = &fname[..pos];
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                let mut shard_sum = 0u64;
+                for entry in rd.flatten() {
+                    let n = entry.file_name().to_string_lossy().to_string();
+                    if n.starts_with(prefix) && n.contains("-of-") && n.ends_with(".gguf") {
+                        shard_sum += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    }
+                }
+                if shard_sum > total_bytes {
+                    total_bytes = shard_sum;
+                }
+            }
+        }
+    }
+    total_bytes as f64 / 1_073_741_824.0
+}
+
+async fn enforce_os_memory_guard_local(
+    state: &AppState,
+    model_path: &str,
+    extra_remote_vram_gb: f64,
+    force: bool,
+) -> Result<(), (StatusCode, String)> {
+    if force {
+        return Ok(());
+    }
+    let model_size_gb = estimate_model_size_gb(std::path::Path::new(model_path));
+    if model_size_gb <= 0.0 {
+        return Ok(());
+    }
+    let local = state.registry.local.read().await.clone();
+    let has_discrete_gpu = local
+        .gpus
+        .iter()
+        .any(|g| g.vendor == "nvidia" || g.vendor == "amd");
+    let local_free_vram: f64 = local
+        .gpus
+        .iter()
+        .filter(|g| g.vendor == "nvidia" || g.vendor == "amd")
+        .map(|g| g.free_vram_gb)
+        .sum();
+    let total_free_vram = local_free_vram + extra_remote_vram_gb;
+    locail_core::check_os_memory_guard(
+        model_size_gb,
+        local.free_ram_gb,
+        total_free_vram,
+        has_discrete_gpu,
+        state.config.telemetry.os_reserve_gb,
+    )
+    .map_err(|msg| (StatusCode::BAD_REQUEST, msg))
+}
+
 async fn post_llm_start(
     State(state): State<AppState>,
     Json(mut req): Json<StartLlmRequest>,
@@ -1266,6 +1330,7 @@ async fn post_llm_start(
             req.model_path = in_zone4.display().to_string();
         }
     }
+    enforce_os_memory_guard_local(&state, &req.model_path, 0.0, req.force).await?;
     let llama_bin = state
         .engine
         .resolve_binary(&state.config.llm.llama_server_bin)
@@ -1322,6 +1387,7 @@ async fn post_pool_start(
     let mut pooled_nodes = vec![state.config.resolved_node_name()];
     let mut skipped_peers = Vec::new();
 
+    let mut pooled_remote_vram_gb = 0.0f64;
     for node in nodes {
         if node.node_id == local_id {
             continue;
@@ -1333,6 +1399,7 @@ async fn post_pool_start(
             }));
             continue;
         }
+        let node_free_vram: f64 = node.gpus.iter().map(|g| g.free_vram_gb).sum();
         let start_url = format!("{}/api/rpc/start", node.endpoint.trim_end_matches('/'));
         match state.http.post(&start_url).send().await {
             Ok(resp) if resp.status().is_success() => {
@@ -1361,6 +1428,7 @@ async fn post_pool_start(
                         if connected {
                             rpc_peers.push(addr);
                             pooled_nodes.push(node.name);
+                            pooled_remote_vram_gb += node_free_vram;
                         } else {
                             skipped_peers.push(json!({
                                 "node": node.name,
@@ -1401,6 +1469,8 @@ async fn post_pool_start(
         }
     };
 
+    enforce_os_memory_guard_local(&state, &resolved_path, pooled_remote_vram_gb, req.force).await?;
+
     let llama_bin = state
         .engine
         .resolve_binary(&state.config.llm.llama_server_bin)
@@ -1416,6 +1486,7 @@ async fn post_pool_start(
                 n_gpu_layers: 99,
                 rpc_peers: rpc_peers.clone(),
                 lora_path: req.lora_path,
+                force: req.force,
             },
         )
         .await
@@ -2934,6 +3005,7 @@ async fn try_autoload_model(
                         n_gpu_layers: 99,
                         rpc_peers: vec![],
                         lora_path: None,
+                        force: false,
                     },
                 )
                 .await

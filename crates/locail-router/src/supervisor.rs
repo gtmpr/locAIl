@@ -24,6 +24,9 @@ pub struct StartLlmRequest {
     /// Optional LoRA adapter `.gguf` path (`--lora`).
     #[serde(default)]
     pub lora_path: Option<String>,
+    /// Bypass the OS memory reserve guard (`telemetry.os_reserve_gb`).
+    #[serde(default)]
+    pub force: bool,
 }
 
 fn default_llm_port() -> u16 {
