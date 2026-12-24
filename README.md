@@ -20,6 +20,29 @@ These links always point to the newest GitHub Release automatically:
 
 ---
 
+## Why locAIl? (USP)
+
+Most local AI tools either run on **one machine** (LM Studio, Unsloth Studio, Ollama) or try to **slice one model's layers** across machines (`exo`, `distributed-llama`, `llama.cpp --rpc`), which stalls over Wi-Fi/Tailscale.
+
+**locAIl is built for developers with mixed everyday hardware** (e.g., a MacBook + a gaming Windows/Linux desktop with an RTX 4090/3090) and wins on four things together:
+
+1. **Gaming-Aware Auto-Routing:** Zero-config discovery across macOS, Windows, and Linux. Automatically routes work to your fastest idle GPU (**2.58× faster** on an RTX 4090 over Tailscale than Mac M4 Max alone), auto-evicts VRAM the moment you launch a game, and fails over cleanly with zero manual switching.
+2. **Task-Parallel Multi-Node Dispatch (Over Layer Splitting):** Instead of paying per-token network latency across Wi-Fi/Tailscale, `/api/mesh/dispatch` fans independent tasks/subagents concurrently across all idle GPUs using a work-stealing queue — hitting **161.96 tok/s aggregate (3.02× faster wall time)** across Mac M4 Max + RTX 4090 in our 3-task Snake benchmark (vs. `12.9–14.9 tok/s` for Tailscale `--rpc` layer splitting).
+3. **Zero-Clutter Ephemeral Sandboxes (Zone 3):** Agent edits, Python scripts, and Playwright tests execute in delete-after-use sandboxes with automatic OS memory reserves (`os_reserve_gb`, default `8 GB`) on macOS, Windows, and Linux — your projects and disks stay clean.
+4. **One ~10 MB Rust Binary + Unified Gateway:** Combines your local runtimes (`Unsloth`, `LM Studio`, `Ollama`, `llama-server`) and installed CLIs (`claude`, `agy`, `opencode`) behind a single OpenAI `/v1` + MCP endpoint, with zero Python/Docker cluster setup.
+
+### How locAIl Compares
+
+| Tool | Best At | Gap locAIl Fills |
+| :--- | :--- | :--- |
+| **`exo`** | Multi-Mac layer/tensor splitting over Thunderbolt/10GbE for 70B+ models | Not built for gaming-aware Windows + Mac routing, task-parallel dispatch, or Zone 3 ephemeral sandboxes |
+| **`llama.cpp` RPC** | Low-level cross-OS GGUF tensor offload | No peer discovery, no gaming auto-evict, no router, slow cold transfers over Tailscale |
+| **`vLLM` + `Ray` / `LiteLLM`** | Production Linux server-rack load balancing | Requires server/Docker/YAML setup; not a zero-config desktop binary |
+| **LM Studio / Unsloth / Ollama** | Single-machine local inference & model UX | Single-node only — no automatic multi-PC routing, gaming eviction, or cross-machine dispatch |
+| **`locAIl`** | **Personal multi-GPU smart router + task-parallel dispatch + ephemeral agent sandboxes** | Layer splitting (`--rpc`) is kept opt-in for wired/10GbE oversized models |
+
+---
+
 ## Status: What's Done (v0.15.1 — locAIl Studio)
 
 | Component | Status | Details |
