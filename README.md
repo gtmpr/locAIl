@@ -1,8 +1,22 @@
 # locAIl
 
+[![Latest Release](https://img.shields.io/github/v/release/gtmpr/locAIl?label=latest%20release&color=10b981)](https://github.com/gtmpr/locAIl/releases/latest)
+[![CI](https://github.com/gtmpr/locAIl/actions/workflows/ci.yml/badge.svg)](https://github.com/gtmpr/locAIl/actions/workflows/ci.yml)
+
 A cross-platform (**macOS, Windows, Linux**), symmetric peer-to-peer AI compute mesh, smart router, and zero-clutter ephemeral sandbox written in **Rust**.
 
 Designed for developers with heterogeneous personal hardware (e.g., an Apple Silicon MacBook + Windows/Linux desktops with RTX 4090 / 3090 GPUs) who want to leverage idle local GPUs alongside subscription-backed CLIs (`claude`, `agy`) without cluttering their machines.
+
+## Download Latest Builds
+
+These links always point to the newest GitHub Release automatically:
+
+| Platform | Direct Download |
+| :--- | :--- |
+| **macOS (Apple Silicon)** | [`locail-macos-arm64.dmg`](https://github.com/gtmpr/locAIl/releases/latest/download/locail-macos-arm64.dmg) |
+| **Windows (x64)** | [`locail-windows-x86_64.exe`](https://github.com/gtmpr/locAIl/releases/latest/download/locail-windows-x86_64.exe) |
+| **Linux (x64)** | [`locail-linux-x86_64`](https://github.com/gtmpr/locAIl/releases/latest/download/locail-linux-x86_64) |
+| **All Releases & Notes** | [github.com/gtmpr/locAIl/releases/latest](https://github.com/gtmpr/locAIl/releases/latest) |
 
 ---
 
