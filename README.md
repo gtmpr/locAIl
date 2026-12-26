@@ -59,10 +59,11 @@ Most local AI tools either run on **one machine** (LM Studio, Unsloth Studio, Ol
 
 ---
 
-## Status: What's Done (v0.15.1 — locAIl Studio)
+## Status: What's Done (v0.16.0 — locAIl Studio)
 
 | Component | Status | Details |
 | :--- | :---: | :--- |
+| **Tier 1 `Auto (Best for Task)` Router & UX Controls (v0.16.0)** | Done | Added lightweight task classifier (`vision`, `embed`, `coding`, `reasoning`, `fast_chat`) + `GET /api/mesh/auto-route` + `model: "auto"` in `/v1/chat/completions`, preferring already-loaded matching models across `IDLE` nodes (zero reload penalty) and reporting `X-Locail-Task` / `X-Locail-AutoModel` in Chat. Also includes the live **Stop** button (`AbortController`) and **Switch to Agent** suggestion banner. |
 | **Cross-OS Memory Reserve Guard (v0.15.1)** | Done | Added configurable `telemetry.os_reserve_gb` (default `8.0 GB`) enforced on **macOS, Windows, and Linux** — caps reported CPU/unified RAM budgets and blocks `llama-server` / pool launches that would dip below OS headroom (with split-GGUF shard summing and optional `force: true` override). |
 | **Speed-Aware Worker Ranking & Parallel Multi-Node Dispatch (v0.15)** | Done | Added `GET /api/mesh/workers` (concurrent `/v1/models` reachability probe skipping localhost-bound ports, ranked by GPU speed tier) and `POST /api/mesh/dispatch` (work-stealing concurrent fan-out across all `IDLE` GPUs), wired into **Compute Mesh** in locAIl Studio. Benchmarked **3.02× faster** wall time (`161.96 tok/s` aggregate across Mac M4 Max + RTX 4090 over Tailscale). |
 | **Qwen XML Tool Parsing, Pool Routing & Windows CUDA RPC Retry (v0.14.3)** | Done | Added Qwen/Unsloth `<tool_call><function=...><parameter=...>` XML parser + `8192` token budget in `agent.rs`; prioritized active local/pooled `llama-server` (`:8080`) over external runtimes for `coder-fast`; added 5s TCP readiness retry in `post_pool_start` for Windows `ggml-rpc-server.exe` CUDA init. |

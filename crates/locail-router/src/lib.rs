@@ -322,6 +322,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/pool/stop", post(post_pool_stop))
         .route("/api/mesh/workers", get(get_mesh_workers))
         .route("/api/mesh/dispatch", post(post_mesh_dispatch))
+        .route("/api/mesh/auto-route", get(get_mesh_auto_route))
         .route("/api/hf/search", get(get_hf_search))
         .route("/api/hf/download", post(post_hf_download))
         .route("/api/hf/download-repo", post(post_hf_download_repo))
@@ -1682,6 +1683,287 @@ async fn get_mesh_workers(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "workers": workers, "count": workers.len() }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskKind {
+    Vision,
+    Embed,
+    Coding,
+    Reasoning,
+    FastChat,
+}
+
+impl TaskKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TaskKind::Vision => "vision",
+            TaskKind::Embed => "embed",
+            TaskKind::Coding => "coding",
+            TaskKind::Reasoning => "reasoning",
+            TaskKind::FastChat => "fast_chat",
+        }
+    }
+}
+
+pub fn classify_task_kind(prompt: &str, has_image: bool) -> TaskKind {
+    if has_image {
+        return TaskKind::Vision;
+    }
+    let p = prompt.to_ascii_lowercase();
+    if p.contains("embed") || p.contains("vector search") || p.contains("semantic similarity") {
+        return TaskKind::Embed;
+    }
+    if p.contains("screenshot")
+        || p.contains("diagram")
+        || p.contains("attached image")
+        || p.contains("in this image")
+        || p.contains("look at this picture")
+    {
+        return TaskKind::Vision;
+    }
+    let reasoning_markers = [
+        "prove",
+        "derive",
+        "tradeoff",
+        "trade-off",
+        "architecture",
+        "compare ",
+        "analyze deeply",
+        "step by step",
+        "strategy",
+        "benchmark",
+        "evaluate",
+        "why did",
+        "root cause",
+    ];
+    if !p.contains("```") && reasoning_markers.iter().any(|m| p.contains(m)) {
+        return TaskKind::Reasoning;
+    }
+    let coding_markers = [
+        "```",
+        "code",
+        "function",
+        "bug",
+        "traceback",
+        "refactor",
+        "compile",
+        "cargo ",
+        "pytest",
+        "unittest",
+        "python",
+        "rust",
+        "javascript",
+        "typescript",
+        "html",
+        "css",
+        " sql ",
+        "sqlite",
+        "postgres",
+        "api ",
+        "endpoint",
+        "server.py",
+        "script",
+        "regex",
+        "git ",
+        "docker",
+        "debug",
+    ];
+    if coding_markers.iter().any(|m| p.contains(m)) {
+        return TaskKind::Coding;
+    }
+    TaskKind::FastChat
+}
+
+pub fn score_model_for_task(model_id: &str, task: TaskKind, is_loaded: bool, speed_score: u32) -> i32 {
+    let m = model_id.to_ascii_lowercase();
+    let is_embed = m.contains("embed") || m.contains("bge-");
+    let is_vision = m.contains("vl") || m.contains("vlm") || m.contains("vision") || m.contains("llava");
+    let is_coder = m.contains("coder") || m.contains("coding") || m.contains("code") || m.contains("fable") || m.contains("distilled");
+    let is_small_dense = m.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+        matches!(tok, "1b" | "2b" | "3b" | "4b" | "7b" | "8b" | "9b")
+    });
+    let is_moe_or_fast = m.contains("a3b")
+        || m.contains("moe")
+        || m.contains("splash")
+        || m.contains("flash")
+        || m.contains("mini")
+        || is_small_dense;
+    let is_large = m.contains("27b") || m.contains("31b") || m.contains("32b") || m.contains("35b") || m.contains("70b") || m.contains("r1") || m.contains("reason");
+
+    let mut score = (speed_score as i32) / 4;
+    // Strongly prefer already-loaded models so Tier 1 auto-routing never triggers a 20-35s reload
+    if is_loaded {
+        score += 500;
+    }
+
+    match task {
+        TaskKind::Embed => {
+            if is_embed {
+                score += 600;
+            } else {
+                score -= 200;
+            }
+        }
+        TaskKind::Vision => {
+            if is_vision {
+                score += 600;
+            } else if is_embed {
+                score -= 600;
+            } else {
+                score -= 100;
+            }
+        }
+        TaskKind::Coding => {
+            if is_embed {
+                score -= 800;
+            }
+            if is_coder {
+                score += 350;
+            } else if is_moe_or_fast {
+                score += 180;
+            } else if is_large {
+                score += 120;
+            }
+        }
+        TaskKind::Reasoning => {
+            if is_embed {
+                score -= 800;
+            }
+            if is_large {
+                score += 320;
+            }
+            if is_coder {
+                score += 120;
+            }
+        }
+        TaskKind::FastChat => {
+            if is_embed {
+                score -= 800;
+            }
+            if is_moe_or_fast {
+                score += 320;
+            } else if is_large {
+                score -= 80;
+            }
+        }
+    }
+    score
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AutoRouteDecision {
+    task: String,
+    node: String,
+    label: String,
+    endpoint: String,
+    model: String,
+    is_loaded: bool,
+    score: i32,
+}
+
+fn payload_has_image(payload: &Value) -> bool {
+    let Some(msgs) = payload.get("messages").and_then(|m| m.as_array()) else {
+        return false;
+    };
+    for msg in msgs {
+        if let Some(parts) = msg.get("content").and_then(|c| c.as_array()) {
+            for p in parts {
+                if let Some(t) = p.get("type").and_then(|v| v.as_str()) {
+                    if t == "image_url" || t == "input_image" {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+async fn select_best_worker_for_task(
+    state: &AppState,
+    prompt: &str,
+    has_image: bool,
+) -> Option<AutoRouteDecision> {
+    let task = classify_task_kind(prompt, has_image);
+    let nodes = state.registry.all_nodes_ranked().await;
+    let reachable = discover_reachable_mesh_workers(state).await;
+    let reachable_eps: std::collections::HashSet<String> = reachable
+        .iter()
+        .map(|w| w.endpoint.clone())
+        .collect();
+
+    let mut best: Option<AutoRouteDecision> = None;
+
+    for node in nodes {
+        if node.status != NodeStatus::Idle {
+            continue;
+        }
+        let primary_gpu = node.gpus.first();
+        let vendor = primary_gpu.map(|g| g.vendor.as_str()).unwrap_or("cpu");
+        let vram = primary_gpu.map(|g| g.total_vram_gb).unwrap_or(0.0);
+
+        for srv in &node.discovered_servers {
+            let ep = srv.endpoint.trim_end_matches('/').to_string();
+            if !reachable_eps.contains(&ep) {
+                continue;
+            }
+            for model in &srv.models {
+                let is_loaded = srv.loaded_models.iter().any(|lm| lm == model);
+                let speed = estimate_worker_speed_score(vendor, vram, is_loaded);
+                let score = score_model_for_task(model, task, is_loaded, speed);
+                if best.as_ref().map(|b| score > b.score).unwrap_or(true) {
+                    best = Some(AutoRouteDecision {
+                        task: task.as_str().to_string(),
+                        node: node.name.clone(),
+                        label: srv.label.clone(),
+                        endpoint: ep.clone(),
+                        model: model.clone(),
+                        is_loaded,
+                        score,
+                    });
+                }
+            }
+        }
+    }
+
+    // Also include probed llama-server workers that aren't in discovered_servers.models
+    for w in reachable {
+        let score = score_model_for_task(&w.model, task, w.is_loaded, w.speed_score);
+        if best.as_ref().map(|b| score > b.score).unwrap_or(true) {
+            best = Some(AutoRouteDecision {
+                task: task.as_str().to_string(),
+                node: w.node,
+                label: w.label,
+                endpoint: w.endpoint,
+                model: w.model,
+                is_loaded: w.is_loaded,
+                score,
+            });
+        }
+    }
+
+    best
+}
+
+#[derive(Debug, Deserialize)]
+struct AutoRouteQuery {
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    has_image: bool,
+}
+
+async fn get_mesh_auto_route(
+    State(state): State<AppState>,
+    Query(q): Query<AutoRouteQuery>,
+) -> Json<Value> {
+    let task = classify_task_kind(&q.prompt, q.has_image);
+    let decision = select_best_worker_for_task(&state, &q.prompt, q.has_image).await;
+    Json(json!({
+        "task": task.as_str(),
+        "decision": decision
+    }))
+}
+
 async fn post_mesh_dispatch(
     State(state): State<AppState>,
     Json(req): Json<MeshDispatchRequest>,
@@ -2755,8 +3037,71 @@ async fn openai_chat_completions(
         return Ok(Json(oai).into_response());
     }
 
-    let resolved_model = state.config.resolve_model_alias(&requested_model);
     let user_prompt = extract_last_user_prompt(&payload);
+    let is_auto_task = requested_model.eq_ignore_ascii_case("auto")
+        || requested_model.eq_ignore_ascii_case("auto-task");
+
+    // Tier 1 Auto (Best for Task): pick the best already-loaded reachable model across IDLE nodes (zero reload cost!)
+    if is_auto_task {
+        let has_img = payload_has_image(&payload);
+        if let Some(decision) = select_best_worker_for_task(&state, &user_prompt, has_img).await {
+            let auto_task_header = decision.task.clone();
+            let auto_model_header = decision.model.clone();
+            let distilled_meta = state.learning.build_distilled_system_prompt(&user_prompt);
+            let mut distilled_header = String::new();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("model".to_string(), json!(decision.model));
+                obj.remove("workspace");
+                let mut system_blocks: Vec<String> = Vec::new();
+                if let Some(ref ws) = verified_workspace {
+                    let listing = summarize_workspace_for_prompt(std::path::Path::new(ws), 80);
+                    system_blocks.push(format!(
+                        "You are running inside locAIl Studio with read-only awareness of the user's granted Zone 1 folder:\nPath: {}\n\nFiles ({}):\n{}\n\nYou can answer questions about this folder layout directly. If the user asks you to open/read many files, edit files, or run commands/tests, tell them to switch the top toggle to **Autonomous Agent** mode so locAIl can execute tools inside a Zone 3 sandbox.",
+                        ws, listing.0, listing.1
+                    ));
+                }
+                if let Some((sys_ctx, sk_n, ex_n)) = distilled_meta {
+                    distilled_header = format!("{} skills, {} examples", sk_n, ex_n);
+                    system_blocks.push(sys_ctx);
+                }
+                if !system_blocks.is_empty() {
+                    let combined = system_blocks.join("\n\n");
+                    if let Some(msgs) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                        msgs.insert(0, json!({ "role": "system", "content": combined }));
+                    }
+                }
+            }
+            let url = format!("{}/v1/chat/completions", decision.endpoint.trim_end_matches('/'));
+            info!(
+                "Auto-routed task='{}' -> {} ({}) on '{}' ({})",
+                decision.task, decision.model, decision.label, decision.node, url
+            );
+            if let Ok(upstream) = state.http.post(&url).json(&payload).send().await {
+                if !upstream.status().is_server_error() {
+                    let status = StatusCode::from_u16(upstream.status().as_u16())
+                        .unwrap_or(StatusCode::OK);
+                    let content_type = upstream
+                        .headers()
+                        .get("content-type")
+                        .cloned()
+                        .unwrap_or_else(|| "application/json".parse().unwrap());
+                    let body = Body::from_stream(upstream.bytes_stream());
+                    let mut builder = Response::builder()
+                        .status(status)
+                        .header("content-type", content_type)
+                        .header("X-Locail-Node", format!("{} ({})", decision.node, decision.label))
+                        .header("X-Locail-Task", auto_task_header)
+                        .header("X-Locail-AutoModel", auto_model_header);
+                    if !distilled_header.is_empty() {
+                        builder = builder.header("X-Locail-Distilled", distilled_header);
+                    }
+                    return Ok(builder.body(body).unwrap());
+                }
+            }
+        }
+    }
+
+    let resolved_model = state.config.resolve_model_alias(&requested_model);
     let distilled_meta = state.learning.build_distilled_system_prompt(&user_prompt);
     let mut distilled_header = String::new();
 
@@ -3077,6 +3422,24 @@ fn verify_mesh_token(config: &MeshConfig, headers: &HeaderMap) -> Result<(), (St
 #[cfg(test)]
 mod e2e_tests {
     use super::*;
+
+    #[test]
+    fn classifies_task_and_prefers_loaded_matching_model() {
+        assert_eq!(classify_task_kind("Write a Python function to sort a list", false), TaskKind::Coding);
+        assert_eq!(classify_task_kind("What is the capital of Japan?", false), TaskKind::FastChat);
+        assert_eq!(classify_task_kind("Compare tradeoffs between SQL and NoSQL architecture", false), TaskKind::Reasoning);
+        assert_eq!(classify_task_kind("What is in this screenshot?", false), TaskKind::Vision);
+        assert_eq!(classify_task_kind("Describe this", true), TaskKind::Vision);
+        assert_eq!(classify_task_kind("Generate an embedding for semantic similarity", false), TaskKind::Embed);
+
+        let moe_fast = score_model_for_task("Duckets/Qwen4-35B-A3B-Splash-4bit", TaskKind::FastChat, true, 800);
+        let dense_27b = score_model_for_task("perplexity-ai/pplx-computer-qwen-3-8-27b-mlx", TaskKind::FastChat, true, 800);
+        assert!(moe_fast > dense_27b, "MoE fast model should beat dense 27B for fast_chat");
+
+        let coder_loaded = score_model_for_task("Qwen3-Coder-30B-A3B", TaskKind::Coding, true, 1000);
+        let embed_loaded = score_model_for_task("nomic-embed-text-v2-moe", TaskKind::Coding, true, 1000);
+        assert!(coder_loaded > embed_loaded, "Coder model should beat embed model for coding");
+    }
 
     #[tokio::test]
     async fn live_http_server_e2e_routes_and_folder_browser_work() {

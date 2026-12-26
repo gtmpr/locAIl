@@ -241,7 +241,9 @@ function populateDynamicBackends(agentsData) {
   latestDiscoveredServers = servers;
 
   const runnableAgents = agents.filter(a => a.runnable_via_chat);
-  let html = '';
+  let html = `<optgroup label="Smart Auto-Routing (Zero Reload Cost)">
+    <option value="auto">Auto (Best for Task · Loaded First)</option>
+  </optgroup>`;
 
   const liveModels = [];
   for (const s of servers) {
@@ -305,6 +307,15 @@ function updateChatReadiness() {
     input.placeholder = chatMode === 'agent'
       ? `Describe an autonomous task for ${model} (runs safely in Zone 3)...`
       : `Message ${model}... (⌘/Ctrl + Enter to send)`;
+    return;
+  }
+
+  if (model === 'auto' || model === 'auto-task') {
+    badge.className = 'badge IDLE';
+    badge.textContent = 'Ready · Auto (Task)';
+    banner.style.display = 'none';
+    sendBtn.disabled = false;
+    input.placeholder = 'Message locAIl — auto-picks the best loaded model for your task... (⌘/Ctrl + Enter)';
     return;
   }
 
@@ -935,7 +946,11 @@ async function sendMessage() {
     const routedNode = resp.headers.get('X-Locail-Node') || model;
     const distilled = resp.headers.get('X-Locail-Distilled');
     const autoloaded = resp.headers.get('X-Locail-AutoLoaded');
+    const autoTask = resp.headers.get('X-Locail-Task');
+    const autoModel = resp.headers.get('X-Locail-AutoModel');
     metaEl.textContent = `Node: ${routedNode}`
+      + (autoTask ? ` · Task: ${autoTask}` : '')
+      + (autoModel ? ` · Model: ${autoModel}` : '')
       + (autoloaded ? ` · Auto-Loaded: ${autoloaded}` : '')
       + (distilled ? ` · Distilled: ${distilled}` : '');
 
