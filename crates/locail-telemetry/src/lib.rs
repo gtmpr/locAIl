@@ -608,7 +608,25 @@ async fn probe_local_servers(
                 return None;
             }
             let models_url = format!("{}/v1/models", ep);
-            if let Ok(resp) = c.get(&models_url).send().await {
+            let mut req_builder = c.get(&models_url);
+            if id == "lmstudio" {
+                if let Ok(tok) = std::env::var("LM_API_TOKEN") {
+                    if !tok.trim().is_empty() {
+                        req_builder = req_builder.bearer_auth(tok.trim());
+                    }
+                }
+            }
+            if let Ok(resp) = req_builder.send().await {
+                if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+                    return Some(DiscoveredServer {
+                        id: id.to_string(),
+                        label: label.to_string(),
+                        endpoint: ep,
+                        models: Vec::new(),
+                        loaded_models: Vec::new(),
+                        auth_required: true,
+                    });
+                }
                 if resp.status().is_success() {
                     if let Ok(val) = resp.json::<serde_json::Value>().await {
                         let mut models = Vec::new();
@@ -630,6 +648,7 @@ async fn probe_local_servers(
                             endpoint: ep,
                             models,
                             loaded_models,
+                            auth_required: false,
                         });
                     }
                 }
@@ -641,6 +660,7 @@ async fn probe_local_servers(
                     endpoint: ep,
                     models: Vec::new(),
                     loaded_models: Vec::new(),
+                    auth_required: false,
                 });
             }
             None

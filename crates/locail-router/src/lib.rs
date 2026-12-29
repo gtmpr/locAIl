@@ -58,7 +58,50 @@ pub struct AppState {
     pub learning: LearningStore,
     pub mcp_registry: McpRegistry,
     pub allowed_folders: Arc<RwLock<Vec<PathBuf>>>,
+    pub worker_ewma_tps: Arc<RwLock<std::collections::HashMap<String, f64>>>,
+    pub runtime_tokens: Arc<RwLock<std::collections::HashMap<String, String>>>,
+    pub active_cancels: Arc<RwLock<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     pub http: reqwest::Client,
+}
+
+pub fn load_runtime_tokens(cache_root: &std::path::Path) -> std::collections::HashMap<String, String> {
+    let mut map: std::collections::HashMap<String, String> = std::fs::read_to_string(cache_root.join("runtime-tokens.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if let Ok(tok) = std::env::var("LM_API_TOKEN") {
+        if !tok.trim().is_empty() && !map.contains_key("lmstudio") {
+            map.insert("lmstudio".to_string(), tok.trim().to_string());
+        }
+    }
+    map
+}
+
+pub fn load_workspace_instructions(root: &std::path::Path) -> Option<String> {
+    for candidate in ["AGENTS.md", "CLAUDE.md", ".locail/rules.md"] {
+        let p = root.join(candidate);
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let capped: String = trimmed.chars().take(4000).collect();
+                return Some(format!("### Project Instructions ({})\n{}", candidate, capped));
+            }
+        }
+    }
+    None
+}
+
+async fn record_worker_ewma(state: &AppState, endpoint: &str, tok_s: f64) {
+    if tok_s <= 0.1 || !tok_s.is_finite() {
+        return;
+    }
+    let ep = endpoint.trim_end_matches('/').to_string();
+    let mut guard = state.worker_ewma_tps.write().await;
+    let updated = match guard.get(&ep) {
+        Some(&old) => 0.35 * tok_s + 0.65 * old,
+        None => tok_s,
+    };
+    guard.insert(ep, (updated * 100.0).round() / 100.0);
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,6 +321,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/shutdown", post(post_shutdown))
         .route("/api/agent/run", post(post_agent_run))
         .route("/api/agent/run-stream", post(post_agent_run_stream))
+        .route("/api/agent/best-of-n", post(post_agent_best_of_n))
+        .route("/api/runs/cancel", post(post_run_cancel))
+        .route("/api/runtimes/token", post(post_runtime_token))
         .route("/api/workspace/undo", post(post_workspace_undo))
         .route("/api/learn/train-qlora", post(post_learn_train_qlora))
         .route("/api/artifacts/:run_id/:filename", get(get_artifact_file))
@@ -325,6 +371,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/mesh/auto-route", get(get_mesh_auto_route))
         .route("/api/mesh/intent", get(get_mesh_intent))
         .route("/api/mesh/deep-review", post(post_mesh_deep_review))
+        .route("/api/mesh/minions", post(post_mesh_minions))
         .route("/api/hf/search", get(get_hf_search))
         .route("/api/hf/download", post(post_hf_download))
         .route("/api/hf/download-repo", post(post_hf_download_repo))
@@ -602,10 +649,19 @@ async fn post_agent_run_stream(
     }
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let cancel_key = req
+        .run_id
+        .clone()
+        .unwrap_or_else(|| format!("run-{}", uuid::Uuid::new_v4()));
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    {
+        let mut guard = state.active_cancels.write().await;
+        guard.insert(cancel_key.clone(), cancel_tx);
+    }
     let state_bg = state.clone();
     tokio::spawn(async move {
         let tx_done = tx.clone();
-        match run_autonomous_agent_with_events(
+        let res = run_autonomous_agent_with_events(
             &state_bg.config,
             &state_bg.registry,
             &state_bg.zones,
@@ -614,9 +670,14 @@ async fn post_agent_run_stream(
             &state_bg.http,
             &req,
             Some(tx),
+            Some(cancel_rx),
         )
-        .await
+        .await;
         {
+            let mut guard = state_bg.active_cancels.write().await;
+            guard.remove(&cancel_key);
+        }
+        match res {
             Ok(res) => {
                 let _ = tx_done.send(json!({ "event": "done", "result": res }));
             }
@@ -1528,6 +1589,7 @@ struct MeshWorker {
     vendor: String,
     speed_score: u32,
     is_loaded: bool,
+    measured_tok_s: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1631,12 +1693,30 @@ async fn discover_reachable_mesh_workers(state: &AppState) -> Vec<MeshWorker> {
     }
 
     // Probe all candidates concurrently with a short timeout so localhost-bound ports are skipped immediately
+    let tokens_snapshot = state.runtime_tokens.read().await.clone();
+    let ewma_snapshot = state.worker_ewma_tps.read().await.clone();
     let mut futs = Vec::new();
     for (node, label, ep, preferred_model, vendor, vram, is_loaded) in candidates {
         let http = state.http.clone();
+        let bearer = tokens_snapshot
+            .get(&ep)
+            .or_else(|| {
+                let lbl = label.to_ascii_lowercase();
+                if lbl.contains("lm studio") {
+                    tokens_snapshot.get("lmstudio")
+                } else {
+                    None
+                }
+            })
+            .cloned();
+        let measured_tok_s = ewma_snapshot.get(&ep).copied();
         futs.push(tokio::spawn(async move {
             let models_url = format!("{}/v1/models", ep);
-            let resp = tokio::time::timeout(Duration::from_millis(1800), http.get(&models_url).send())
+            let mut req_b = http.get(&models_url);
+            if let Some(ref tok) = bearer {
+                req_b = req_b.bearer_auth(tok);
+            }
+            let resp = tokio::time::timeout(Duration::from_millis(1800), req_b.send())
                 .await
                 .ok()?
                 .ok()?;
@@ -1657,7 +1737,12 @@ async fn discover_reachable_mesh_workers(state: &AppState) -> Vec<MeshWorker> {
                 .and_then(|id| id.as_str())
                 .map(|s| s.to_string());
             let model = preferred_model.or(probed_model)?;
-            let speed_score = estimate_worker_speed_score(&vendor, vram, is_loaded);
+            let speed_score = match measured_tok_s {
+                Some(tps) if tps > 0.1 => {
+                    (tps * 15.0) as u32 + if is_loaded { 200 } else { 0 }
+                }
+                _ => estimate_worker_speed_score(&vendor, vram, is_loaded),
+            };
             Some(MeshWorker {
                 node,
                 label,
@@ -1666,6 +1751,7 @@ async fn discover_reachable_mesh_workers(state: &AppState) -> Vec<MeshWorker> {
                 vendor,
                 speed_score,
                 is_loaded,
+                measured_tok_s,
             })
         }));
     }
@@ -2495,6 +2581,468 @@ async fn post_mesh_deep_review(
     })))
 }
 
+#[derive(Debug, Deserialize)]
+struct CancelRunRequest {
+    run_id: String,
+}
+
+async fn post_run_cancel(
+    State(state): State<AppState>,
+    Json(req): Json<CancelRunRequest>,
+) -> Json<Value> {
+    let mut guard = state.active_cancels.write().await;
+    if let Some(tx) = guard.remove(&req.run_id) {
+        let _ = tx.send(true);
+        Json(json!({ "ok": true, "cancelled": req.run_id }))
+    } else {
+        Json(json!({ "ok": false, "reason": "run_id not active" }))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RuntimeTokenRequest {
+    key: String,
+    token: String,
+}
+
+async fn post_runtime_token(
+    State(state): State<AppState>,
+    Json(req): Json<RuntimeTokenRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let k = req.key.trim().to_string();
+    if k.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "key cannot be empty".into()));
+    }
+    let mut guard = state.runtime_tokens.write().await;
+    if req.token.trim().is_empty() {
+        guard.remove(&k);
+    } else {
+        guard.insert(k.clone(), req.token.trim().to_string());
+    }
+    let path = state.zones.cache_root.join("runtime-tokens.json");
+    let raw = serde_json::to_string_pretty(&*guard)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    std::fs::write(&path, raw)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "key": k })))
+}
+
+#[derive(Debug, Deserialize)]
+struct MinionsRequest {
+    workspace: String,
+    goal: String,
+    #[serde(default)]
+    planner_model: Option<String>,
+}
+
+/// Stanford MinionS-style hybrid execution:
+/// 1. Planner (frontier CLI or #1 node) sees ONLY file tree + goal -> decomposes into 3-4 sub-tasks.
+/// 2. Local idle GPUs execute sub-tasks concurrently over local file excerpts (raw files stay local!).
+/// 3. Planner/lead merges ONLY the compact local findings into the final response.
+async fn post_mesh_minions(
+    State(state): State<AppState>,
+    Json(req): Json<MinionsRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let ws_path = PathBuf::from(req.workspace.trim());
+    {
+        let allowed = state.allowed_folders.read().await;
+        if !allowed.iter().any(|a| a == &ws_path) || !ws_path.is_dir() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Workspace must be in Granted Zone 1 Folders before running MinionS".into(),
+            ));
+        }
+    }
+
+    let mut workers = discover_reachable_mesh_workers(&state).await;
+    let mut seen_nodes = std::collections::HashSet::new();
+    workers.retain(|w| seen_nodes.insert(w.node.clone()));
+    if workers.is_empty() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No reachable IDLE local LLM workers found for MinionS local execution.".into(),
+        ));
+    }
+
+    let local_node = state.registry.local.read().await.clone();
+    let planner_cli = req
+        .planner_model
+        .as_deref()
+        .and_then(|m| {
+            local_node
+                .detected_agents
+                .iter()
+                .find(|a| a.id == m && a.runnable_via_chat)
+                .cloned()
+        })
+        .or_else(|| {
+            local_node
+                .detected_agents
+                .iter()
+                .find(|a| a.runnable_via_chat && (a.id == "agy" || a.id == "claude"))
+                .cloned()
+        });
+
+    let t_start = std::time::Instant::now();
+    let (file_count, tree) = summarize_workspace_for_prompt(&ws_path, 120);
+    let plan_prompt = format!(
+        "You are the MinionS Decomposer. Raw source files stay LOCAL on the user's GPUs.\nGoal: {}\n\nWorkspace ({} files):\n{}\n\nDecompose this goal into 3 short, independent investigation/subtask questions that local GPUs can answer in parallel. Return ONLY a JSON array of 3 strings.",
+        req.goal, file_count, tree
+    );
+
+    let (planner_name, plan_raw) = if let Some(ref cli) = planner_cli {
+        let ws_str = ws_path.display().to_string();
+        let res = run_cli_adapter(&cli.id, &cli.binary_or_path, &plan_prompt, Some(&ws_str)).await;
+        let txt = res
+            .ok()
+            .and_then(|o| {
+                o.output
+                    .get("result")
+                    .or_else(|| o.output.get("response"))
+                    .or_else(|| o.output.get("raw"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_default();
+        (format!("{} (CLI)", cli.id), txt)
+    } else {
+        let lead = &workers[0];
+        let url = format!("{}/v1/chat/completions", lead.endpoint);
+        let payload = json!({
+            "model": lead.model,
+            "messages": [{ "role": "user", "content": plan_prompt }],
+            "max_tokens": 400,
+            "temperature": 0.1,
+            "stream": false
+        });
+        let txt = state
+            .http
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .ok()
+            .and_then(|r| if r.status().is_success() { Some(r) } else { None });
+        let body_txt = match txt {
+            Some(r) => r
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|b| b.pointer("/choices/0/message/content").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        (format!("{} ({})", lead.node, lead.label), body_txt)
+    };
+
+    let subtasks: Vec<String> = serde_json::from_str::<Vec<String>>(plan_raw.trim())
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            let lines: Vec<String> = plan_raw
+                .lines()
+                .map(|l| l.trim().trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-' || c == ' ').to_string())
+                .filter(|l| l.len() > 8)
+                .take(4)
+                .collect();
+            if lines.is_empty() {
+                vec![
+                    format!("Identify the main entrypoints and relevant modules for: {}", req.goal),
+                    format!("Analyze implementation details, edge cases, and constraints for: {}", req.goal),
+                    format!("Identify test coverage and verification steps for: {}", req.goal),
+                ]
+            } else {
+                lines
+            }
+        });
+
+    let digest = build_workspace_review_digest(&ws_path, 20_000);
+    let tasks_arc = Arc::new(subtasks);
+    let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut handles = Vec::new();
+
+    for worker in workers.clone() {
+        let http = state.http.clone();
+        let tasks_ref = Arc::clone(&tasks_arc);
+        let idx_ref = Arc::clone(&next_idx);
+        let digest_ref = digest.clone();
+        let goal_ref = req.goal.clone();
+        handles.push(tokio::spawn(async move {
+            let mut items = Vec::new();
+            let mut tokens = 0u64;
+            let mut secs = 0.0f64;
+            loop {
+                let i = idx_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if i >= tasks_ref.len() {
+                    break;
+                }
+                let q = &tasks_ref[i];
+                let url = format!("{}/v1/chat/completions", worker.endpoint);
+                let prompt = format!(
+                    "Overall Goal: {}\nYour Focused Local Subtask: {}\nAnswer concisely using ONLY the local codebase digest below (cite file names):\n\n{}",
+                    goal_ref, q, digest_ref
+                );
+                let payload = json!({
+                    "model": worker.model,
+                    "messages": [{ "role": "user", "content": prompt }],
+                    "max_tokens": 600,
+                    "temperature": 0.1,
+                    "stream": false
+                });
+                let t0 = std::time::Instant::now();
+                let res = http.post(&url).json(&payload).send().await;
+                let dt = t0.elapsed().as_secs_f64();
+                let (ans, comp_toks, err) = match res {
+                    Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+                        Ok(b) => (
+                            b.pointer("/choices/0/message/content")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            b.pointer("/usage/completion_tokens")
+                                .and_then(|v| v.as_u64())
+                                .or_else(|| b.pointer("/timings/predicted_n").and_then(|v| v.as_u64()))
+                                .unwrap_or(0),
+                            None,
+                        ),
+                        Err(e) => (String::new(), 0, Some(e.to_string())),
+                    },
+                    Ok(r) => (String::new(), 0, Some(format!("HTTP {}", r.status()))),
+                    Err(e) => (String::new(), 0, Some(e.to_string())),
+                };
+                tokens += comp_toks;
+                secs += dt;
+                items.push(json!({
+                    "subtask": q,
+                    "node": worker.node,
+                    "worker_label": worker.label,
+                    "wall_seconds": (dt * 100.0).round() / 100.0,
+                    "completion_tokens": comp_toks,
+                    "answer": ans,
+                    "error": err
+                }));
+            }
+            let avg_tps = if secs > 0.0 { tokens as f64 / secs } else { 0.0 };
+            (
+                json!({
+                    "node": worker.node,
+                    "label": worker.label,
+                    "endpoint": worker.endpoint,
+                    "tasks_completed": items.len(),
+                    "completion_tokens": tokens,
+                    "avg_tok_s": (avg_tps * 100.0).round() / 100.0
+                }),
+                items,
+            )
+        }));
+    }
+
+    let mut worker_summaries = Vec::new();
+    let mut subtask_results = Vec::new();
+    let mut total_tokens = 0u64;
+    for h in handles {
+        if let Ok((ws_sum, items)) = h.await {
+            if let (Some(ep), Some(tps)) = (
+                ws_sum.get("endpoint").and_then(|v| v.as_str()),
+                ws_sum.get("avg_tok_s").and_then(|v| v.as_f64()),
+            ) {
+                record_worker_ewma(&state, ep, tps).await;
+            }
+            total_tokens += ws_sum.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            worker_summaries.push(ws_sum);
+            subtask_results.extend(items);
+        }
+    }
+
+    let compact_findings: String = subtask_results
+        .iter()
+        .map(|it| {
+            format!(
+                "### Subtask ({}): {}\n{}\n",
+                it.get("node").and_then(|v| v.as_str()).unwrap_or(""),
+                it.get("subtask").and_then(|v| v.as_str()).unwrap_or(""),
+                it.get("answer").and_then(|v| v.as_str()).unwrap_or("")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let synth_prompt = format!(
+        "Goal: {}\n\nSynthesize these compact local worker findings into a clear, actionable final answer:\n\n{}",
+        req.goal, compact_findings
+    );
+    let synthesis = if let Some(ref cli) = planner_cli {
+        let ws_str = ws_path.display().to_string();
+        run_cli_adapter(&cli.id, &cli.binary_or_path, &synth_prompt, Some(&ws_str))
+            .await
+            .ok()
+            .and_then(|o| {
+                o.output
+                    .get("result")
+                    .or_else(|| o.output.get("response"))
+                    .or_else(|| o.output.get("raw"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_default()
+    } else {
+        let lead = &workers[0];
+        let url = format!("{}/v1/chat/completions", lead.endpoint);
+        let payload = json!({
+            "model": lead.model,
+            "messages": [{ "role": "user", "content": synth_prompt }],
+            "max_tokens": 900,
+            "temperature": 0.1,
+            "stream": false
+        });
+        match state.http.post(&url).json(&payload).send().await {
+            Ok(r) if r.status().is_success() => r
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|b| b.pointer("/choices/0/message/content").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    };
+
+    let wall_seconds = t_start.elapsed().as_secs_f64();
+    let aggregate_tok_s = if wall_seconds > 0.0 {
+        total_tokens as f64 / wall_seconds
+    } else {
+        0.0
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "planner": planner_name,
+        "wall_seconds": (wall_seconds * 100.0).round() / 100.0,
+        "total_completion_tokens": total_tokens,
+        "aggregate_tok_s": (aggregate_tok_s * 100.0).round() / 100.0,
+        "workers_used": worker_summaries,
+        "subtasks": subtask_results,
+        "synthesis": synthesis
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct BestOfNRequest {
+    workspace: PathBuf,
+    goal: String,
+    #[serde(default = "default_best_of_n_model")]
+    model: String,
+    #[serde(default = "default_best_of_n_count")]
+    n: usize,
+    #[serde(default = "default_best_of_n_steps")]
+    max_steps: usize,
+}
+
+fn default_best_of_n_model() -> String {
+    "coder-fast".to_string()
+}
+fn default_best_of_n_count() -> usize {
+    2
+}
+fn default_best_of_n_steps() -> usize {
+    6
+}
+
+async fn post_agent_best_of_n(
+    State(state): State<AppState>,
+    Json(req): Json<BestOfNRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    {
+        let allowed = state.allowed_folders.read().await;
+        if !allowed.iter().any(|p| p == &req.workspace) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Workspace must be in Granted Zone 1 Folders before running Best-of-N".into(),
+            ));
+        }
+    }
+
+    let n = req.n.clamp(1, 3);
+    let temps = [0.1f32, 0.35, 0.6];
+    let t_start = std::time::Instant::now();
+    let mut handles = Vec::new();
+
+    for idx in 0..n {
+        let st = state.clone();
+        let agent_req = AgentRunRequest {
+            goal: req.goal.clone(),
+            workspace: req.workspace.clone(),
+            model: req.model.clone(),
+            max_steps: req.max_steps.clamp(1, 10),
+            auto_escalate_frontier: false,
+            permission_mode: "sandbox".to_string(),
+            run_id: None,
+            test_gated_escalate: false,
+            temperature: Some(temps[idx % temps.len()]),
+        };
+        handles.push(tokio::spawn(async move {
+            let res = run_autonomous_agent_with_events(
+                &st.config,
+                &st.registry,
+                &st.zones,
+                &st.learning,
+                &st.mcp_registry,
+                &st.http,
+                &agent_req,
+                None,
+                None,
+            )
+            .await;
+            (idx, res)
+        }));
+    }
+
+    let mut candidates = Vec::new();
+    let mut winner: Option<crate::agent::AgentRunResult> = None;
+    let mut winner_index: Option<usize> = None;
+    for h in handles {
+        if let Ok((idx, res)) = h.await {
+            match res {
+                Ok(r) => {
+                    let has_edits = !r.proposed_edits.is_empty();
+                    let passed = has_edits
+                        && !r
+                            .steps
+                            .iter()
+                            .any(|s| s.tool == "run_command" && s.output_preview.starts_with("exit_code=") && !s.output_preview.starts_with("exit_code=0"));
+                    if passed && winner.is_none() {
+                        winner_index = Some(idx);
+                        winner = Some(r.clone());
+                    }
+                    candidates.push(json!({
+                        "index": idx,
+                        "passed": passed,
+                        "routed_node": r.routed_node,
+                        "steps_count": r.steps.len(),
+                        "edits_count": r.proposed_edits.len(),
+                        "summary": r.summary
+                    }));
+                }
+                Err(e) => {
+                    candidates.push(json!({
+                        "index": idx,
+                        "passed": false,
+                        "error": e.to_string()
+                    }));
+                }
+            }
+        }
+    }
+
+    let wall_seconds = t_start.elapsed().as_secs_f64();
+    Ok(Json(json!({
+        "ok": true,
+        "wall_seconds": (wall_seconds * 100.0).round() / 100.0,
+        "winner_index": winner_index,
+        "winner": winner,
+        "candidates": candidates
+    })))
+}
+
 async fn post_mesh_dispatch(
     State(state): State<AppState>,
     Json(req): Json<MeshDispatchRequest>,
@@ -2665,6 +3213,12 @@ async fn post_mesh_dispatch(
     let mut total_tokens: u64 = 0;
     for h in handles {
         if let Ok((w_sum, res_list)) = h.await {
+            if let (Some(ep), Some(tps)) = (
+                w_sum.get("endpoint").and_then(|v| v.as_str()),
+                w_sum.get("avg_tok_s").and_then(|v| v.as_f64()),
+            ) {
+                record_worker_ewma(&state, ep, tps).await;
+            }
             total_tokens += w_sum
                 .get("completion_tokens")
                 .and_then(|v| v.as_u64())
@@ -3588,7 +4142,11 @@ async fn openai_chat_completions(
                 obj.remove("workspace");
                 let mut system_blocks: Vec<String> = Vec::new();
                 if let Some(ref ws) = verified_workspace {
-                    let listing = summarize_workspace_for_prompt(std::path::Path::new(ws), 80);
+                    let ws_path = std::path::Path::new(ws);
+                    if let Some(rules) = load_workspace_instructions(ws_path) {
+                        system_blocks.push(rules);
+                    }
+                    let listing = summarize_workspace_for_prompt(ws_path, 80);
                     system_blocks.push(format!(
                         "You are running inside locAIl Studio with read-only awareness of the user's granted Zone 1 folder:\nPath: {}\n\nFiles ({}):\n{}\n\nYou can answer questions about this folder layout directly. If the user asks you to open/read many files, edit files, or run commands/tests, tell them to switch the top toggle to **Autonomous Agent** mode so locAIl can execute tools inside a Zone 3 sandbox.",
                         ws, listing.0, listing.1
@@ -3648,7 +4206,11 @@ async fn openai_chat_completions(
         obj.remove("workspace");
         let mut system_blocks: Vec<String> = Vec::new();
         if let Some(ref ws) = verified_workspace {
-            let listing = summarize_workspace_for_prompt(std::path::Path::new(ws), 80);
+            let ws_path = std::path::Path::new(ws);
+            if let Some(rules) = load_workspace_instructions(ws_path) {
+                system_blocks.push(rules);
+            }
+            let listing = summarize_workspace_for_prompt(ws_path, 80);
             system_blocks.push(format!(
                 "You are running inside locAIl Studio with read-only awareness of the user's granted Zone 1 folder:\nPath: {}\n\nFiles ({}):\n{}\n\nYou can answer questions about this folder layout directly. If the user asks you to open/read many files, edit files, or run commands/tests, tell them to switch the top toggle to **Autonomous Agent** mode so locAIl can execute tools inside a Zone 3 sandbox.",
                 ws, listing.0, listing.1
@@ -3965,6 +4527,19 @@ mod e2e_tests {
     use super::*;
 
     #[test]
+    fn loads_workspace_instructions_and_runtime_tokens() {
+        let tmp = std::env::temp_dir().join(format!("locail-inst-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("AGENTS.md"), "Always run cargo test before finishing.").unwrap();
+        let rules = load_workspace_instructions(&tmp).unwrap();
+        assert!(rules.contains("Always run cargo test"));
+        std::fs::write(tmp.join("runtime-tokens.json"), "{\"lmstudio\":\"tok-123\"}").unwrap();
+        let toks = load_runtime_tokens(&tmp);
+        assert_eq!(toks.get("lmstudio").map(|s| s.as_str()), Some("tok-123"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn classifies_workflow_intents_cleanly() {
         assert_eq!(classify_workflow_intent("Explain how the router works"), WorkflowIntent::ExplainAnalyze);
         assert!(classify_workflow_intent("Explain how the router works").is_read_only());
@@ -4018,6 +4593,9 @@ mod e2e_tests {
             learning: LearningStore::new(&zones.cache_root),
             mcp_registry: McpRegistry::new(&zones.cache_root),
             allowed_folders: Arc::new(RwLock::new(Vec::new())),
+            worker_ewma_tps: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            runtime_tokens: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            active_cancels: Arc::new(RwLock::new(std::collections::HashMap::new())),
             http: reqwest::Client::new(),
         };
 

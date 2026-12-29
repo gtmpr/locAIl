@@ -239,6 +239,7 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
             let engine = EngineManager::new(&zones.cache_root);
             let learning = LearningStore::new(&zones.cache_root);
             let mcp_registry = McpRegistry::new(&zones.cache_root);
+            let runtime_tokens = locail_router::load_runtime_tokens(&zones.cache_root);
             let state = AppState {
                 config: Arc::new(config.clone()),
                 registry,
@@ -249,6 +250,9 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
                 learning,
                 mcp_registry,
                 allowed_folders: Arc::new(tokio::sync::RwLock::new(persisted_folders)),
+                worker_ewma_tps: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+                runtime_tokens: Arc::new(tokio::sync::RwLock::new(runtime_tokens)),
+                active_cancels: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
                 http: reqwest::Client::builder()
                     .no_proxy()
                     .build()

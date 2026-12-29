@@ -59,10 +59,11 @@ Most local AI tools either run on **one machine** (LM Studio, Unsloth Studio, Ol
 
 ---
 
-## Status: What's Done (v0.18.0 — locAIl Studio)
+## Status: What's Done (v0.19.0 — locAIl Studio)
 
 | Component | Status | Details |
 | :--- | :---: | :--- |
+| **Hybrid MinionS, Best-of-N, EWMA Routing & Full Studio Ergonomics (v0.19.0)** | Done | Added Stanford `MinionS`-style hybrid endpoint (`POST /api/mesh/minions`), parallel Zone 3 `Best-of-N` verified patching (`POST /api/agent/best-of-n`), test-gated escalation, `grep_search` + line-ranged `read_file` + `scout_repo` context isolation, automatic `AGENTS.md`/`CLAUDE.md` loading, live EWMA `tok/s` scoring, `auth_required` runtime badges + Bearer token API, true backend `/api/runs/cancel`, Markdown tables, sidebar Recent Chats, Tools menu, context token meter, `@file` + drag-drop/paste image attachments, and rich card persistence. |
 | **Chat Ergonomics: Persistent Sessions, Retry/Edit/Copy, Settings & Slash Commands (v0.18.0)** | Done | Persists chat sessions across reloads (`localStorage`) with a session switcher; adds **Copy**, **Retry / Regenerate**, and **Edit & Re-run** buttons on messages; adds a collapsible **Settings** bar (Temperature, Max Tokens, Custom System Prompt); adds `/review`, `/plan`, `/compact`, `/clear`, and `/help` slash commands in the composer. |
 | **Workflow-Intent Layer, Built-in Playbooks, Mesh Deep Review & Clean Markdown (v0.17.0)** | Done | Added `WorkflowIntent` classifier (`explain_analyze`, `review_audit`, `plan_design`, `implement_fix`, `ambiguous`) + `GET /api/mesh/intent` enforcing read-only mode on explain/review/plan runs; auto-seeded 4 structured `SKILL.md` playbooks (`repo-onboarding`, `code-review`, `bug-triage`, `architecture-tradeoffs`); added opt-in **Mesh Deep Review** (`POST /api/mesh/deep-review`) fanning 3 parallel lenses + synthesizer across idle GPUs; upgraded Studio `renderMarkdown` to render headings, lists, links, and hide raw `file:///` URIs as clean filename pills. |
 | **Tier 1 `Auto (Best for Task)` Router & UX Controls (v0.16.0)** | Done | Added lightweight task classifier (`vision`, `embed`, `coding`, `reasoning`, `fast_chat`) + `GET /api/mesh/auto-route` + `model: "auto"` in `/v1/chat/completions`, preferring already-loaded matching models across `IDLE` nodes (zero reload penalty) and reporting `X-Locail-Task` / `X-Locail-AutoModel` in Chat. Also includes the live **Stop** button (`AbortController`) and **Switch to Agent** suggestion banner. |

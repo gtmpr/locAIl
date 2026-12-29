@@ -14,12 +14,39 @@ let currentSessionId = null;
 const SESSIONS_KEY = 'locail_studio_sessions_v1';
 const GEN_SETTINGS_KEY = 'locail_studio_gen_v1';
 
+let attachedImages = [];
+let latestWorkspaceFiles = [];
+let activeRunId = null;
+
+function toggleToolsMenu() {
+  const dd = document.getElementById('toolsDropdown');
+  if (dd) dd.classList.toggle('open');
+}
+
+function closeToolsMenu() {
+  const dd = document.getElementById('toolsDropdown');
+  if (dd) dd.classList.remove('open');
+}
+
+function updateContextMeter() {
+  const el = document.getElementById('ctxMeterLabel');
+  if (!el) return;
+  const histChars = chatHistory.reduce((acc, m) => acc + (typeof m.content === 'string' ? m.content.length : 400), 0);
+  const inputChars = (document.getElementById('chatInput')?.value || '').length;
+  const attachChars = attachedContext ? (attachedContext.content || '').length : 0;
+  const approxTok = Math.round((histChars + inputChars + attachChars) / 4);
+  const kStr = approxTok >= 1000 ? `${(approxTok / 1000).toFixed(1)}k` : `${approxTok}`;
+  el.textContent = `~${kStr} / 32k tok${attachedImages.length ? ` · ${attachedImages.length} image(s)` : ''}`;
+  el.style.color = approxTok > 22000 ? 'var(--amber)' : 'var(--muted)';
+}
+
 function loadGenSettings() {
   try {
     const s = JSON.parse(localStorage.getItem(GEN_SETTINGS_KEY) || '{}');
     if (document.getElementById('genTemp') && s.temperature != null) document.getElementById('genTemp').value = s.temperature;
     if (document.getElementById('genMaxTokens') && s.max_tokens != null) document.getElementById('genMaxTokens').value = s.max_tokens;
     if (document.getElementById('genSystemPrompt') && s.system_prompt != null) document.getElementById('genSystemPrompt').value = s.system_prompt;
+    if (document.getElementById('genTestEscalate') && s.test_gated_escalate != null) document.getElementById('genTestEscalate').checked = !!s.test_gated_escalate;
   } catch {}
 }
 
@@ -27,10 +54,12 @@ function getGenSettings() {
   const temperature = parseFloat(document.getElementById('genTemp')?.value || '0.2');
   const max_tokens = parseInt(document.getElementById('genMaxTokens')?.value || '4096', 10);
   const system_prompt = (document.getElementById('genSystemPrompt')?.value || '').trim();
+  const test_gated_escalate = !!(document.getElementById('genTestEscalate')?.checked);
   return {
     temperature: Number.isFinite(temperature) ? temperature : 0.2,
     max_tokens: Number.isFinite(max_tokens) ? max_tokens : 4096,
-    system_prompt
+    system_prompt,
+    test_gated_escalate
   };
 }
 
@@ -73,16 +102,40 @@ function saveCurrentSession() {
 }
 
 function renderSessionPicker() {
-  const sel = document.getElementById('chatSessionSelect');
-  if (!sel) return;
+  const list = document.getElementById('sidebarChatsList');
+  if (!list) return;
   const sessions = loadAllSessions();
   if (!sessions.length) {
-    sel.innerHTML = `<option value="">Current Chat</option>`;
+    list.innerHTML = `<div class="meta" style="padding:4px 10px;font-size:11.5px;">No saved chats yet.</div>`;
+    updateContextMeter();
     return;
   }
-  sel.innerHTML = sessions.map(s =>
-    `<option value="${escapeHtml(s.id)}" ${s.id === currentSessionId ? 'selected' : ''}>${escapeHtml(s.title)}</option>`
-  ).join('');
+  list.innerHTML = sessions.map(s => {
+    const escId = s.id.replace(/'/g, "\\'");
+    const activeCls = s.id === currentSessionId ? 'active' : '';
+    return `<div class="sidebar-chat-item ${activeCls}" onclick="switchChatSession('${escId}')">
+      <span class="sidebar-chat-title">${escapeHtml(s.title)}</span>
+      <button class="btn-sm btn-ghost" style="padding:0 4px;font-size:11px;" onclick="event.stopPropagation();deleteSessionById('${escId}')" title="Delete chat">✕</button>
+    </div>`;
+  }).join('');
+  updateContextMeter();
+}
+
+function deleteSessionById(id) {
+  const remaining = loadAllSessions().filter(s => s.id !== id);
+  writeAllSessions(remaining);
+  if (id === currentSessionId) {
+    if (remaining.length) {
+      switchChatSession(remaining[0].id);
+    } else {
+      currentSessionId = null;
+      chatHistory = [];
+      renderChatHistoryFromState();
+      renderSessionPicker();
+    }
+  } else {
+    renderSessionPicker();
+  }
 }
 
 function copyTextB64(b64) {
@@ -133,10 +186,11 @@ function renderChatHistoryFromState() {
       </div>`;
     }
     const prevUser = idx > 0 ? chatHistory[idx - 1]?.content || '' : '';
-    const pB64 = btoa(unescape(encodeURIComponent(prevUser)));
+    const pB64 = btoa(unescape(encodeURIComponent(typeof prevUser === 'string' ? prevUser : '')));
+    const bodyContent = m.richHtml ? m.richHtml : renderMarkdown(m.content || '');
     return `<div class="msg assistant">
-      <div class="msg-head"><span>Assistant</span><span>Saved</span></div>
-      <div class="msg-body">${renderMarkdown(m.content || '')}</div>
+      <div class="msg-head"><span>${escapeHtml(m.label || 'Assistant')}</span><span>${escapeHtml(m.meta || 'Saved')}</span></div>
+      <div class="msg-body">${bodyContent}</div>
       <div style="margin-top:8px;display:flex;justify-content:flex-end;gap:6px;">
         <button class="btn-sm btn-ghost" onclick="copyTextB64('${b64}')">Copy</button>
         <button class="btn-sm btn-ghost" onclick="regenerateAt(${idx})">Retry</button>
@@ -203,12 +257,226 @@ function setStreamingState(running) {
 }
 
 function stopGeneration() {
+  if (activeRunId) {
+    fetch('/api/runs/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run_id: activeRunId })
+    }).catch(() => {});
+    activeRunId = null;
+  }
   if (activeRequestController) {
     activeRequestController.abort();
     activeRequestController = null;
   }
   setStreamingState(false);
-  toast('Stopped generation.');
+  toast('Stopped generation & notified backend.');
+}
+
+function handleComposerInput() {
+  checkAgentSuggestion();
+  updateContextMeter();
+  const popup = document.getElementById('atFilePopup');
+  const input = document.getElementById('chatInput');
+  if (!popup || !input) return;
+  const val = input.value;
+  const m = val.match(/(?:^|\s)@([A-Za-z0-9_.\-\/]*)$/);
+  if (!m || !latestWorkspaceFiles.length) {
+    popup.style.display = 'none';
+    return;
+  }
+  const q = m[1].toLowerCase();
+  const matches = latestWorkspaceFiles.filter(f => f.path.toLowerCase().includes(q)).slice(0, 8);
+  if (!matches.length) {
+    popup.style.display = 'none';
+    return;
+  }
+  popup.style.display = 'flex';
+  popup.innerHTML = matches.map(f => {
+    const esc = f.path.replace(/'/g, "\\'");
+    return `<div class="file-row" onclick="selectAtFile('${esc}')"><span>@${escapeHtml(f.path)}</span><span class="meta">${fmtBytes(f.size)}</span></div>`;
+  }).join('');
+}
+
+async function selectAtFile(relPath) {
+  const popup = document.getElementById('atFilePopup');
+  if (popup) popup.style.display = 'none';
+  const input = document.getElementById('chatInput');
+  if (input) {
+    input.value = input.value.replace(/@[A-Za-z0-9_.\-\/]*$/, '').trimEnd() + (input.value.trim() ? ' ' : '');
+  }
+  const ws = document.getElementById('chatWorkspace')?.value;
+  if (!ws) return;
+  const r = await fetch('/api/workspace/file?workspace=' + encodeURIComponent(ws) + '&rel=' + encodeURIComponent(relPath));
+  if (!r.ok) return;
+  const data = await r.json();
+  attachedContext = data;
+  renderAttachedBar();
+  toast('Attached ' + relPath);
+  input?.focus();
+}
+
+function handleComposerPaste(e) {
+  const items = e.clipboardData?.items || [];
+  for (const item of items) {
+    if (item.type && item.type.startsWith('image/')) {
+      e.preventDefault();
+      const file = item.getAsFile();
+      if (!file) continue;
+      const reader = new FileReader();
+      reader.onload = () => {
+        attachedImages.push({ name: file.name || 'pasted-image.png', dataUrl: reader.result });
+        renderAttachedBar();
+        toast('Attached pasted image (triggers vision routing).');
+      };
+      reader.readAsDataURL(file);
+    }
+  }
+}
+
+function handleComposerDrop(e) {
+  e.preventDefault();
+  const files = e.dataTransfer?.files || [];
+  for (const file of files) {
+    if (file.type && file.type.startsWith('image/')) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        attachedImages.push({ name: file.name, dataUrl: reader.result });
+        renderAttachedBar();
+      };
+      reader.readAsDataURL(file);
+    } else if (file.size < 200000) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        attachedContext = { path: file.name, content: String(reader.result || '') };
+        renderAttachedBar();
+      };
+      reader.readAsText(file);
+    }
+  }
+}
+
+function renderAttachedBar() {
+  const bar = document.getElementById('attachedContextBar');
+  if (!bar) return;
+  if (!attachedContext && !attachedImages.length) {
+    bar.style.display = 'none';
+    updateContextMeter();
+    return;
+  }
+  bar.style.display = 'flex';
+  const parts = [];
+  if (attachedContext) parts.push(`<span>File: <b>${escapeHtml(attachedContext.path)}</b></span>`);
+  if (attachedImages.length) parts.push(`<span>Images: <b>${attachedImages.length}</b></span>`);
+  bar.innerHTML = parts.join(' · ') + ` <button class="btn-sm btn-ghost" onclick="clearAttachment()">Remove</button>`;
+  updateContextMeter();
+}
+
+async function runMinionsHybrid() {
+  const ws = document.getElementById('chatWorkspace')?.value;
+  if (!ws) return toast('Choose a project folder first (+ Choose Folder).', 'err');
+  const goal = (document.getElementById('chatInput')?.value || '').trim() || 'Summarize the architecture, key modules, and test coverage of this codebase.';
+  document.getElementById('chatInput').value = '';
+  const log = document.getElementById('chatLog');
+  if (chatHistory.length === 0) log.innerHTML = '';
+  log.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="msg-head"><span>You · MinionS Hybrid</span><span>Frontier Plan + Local Mesh</span></div>${escapeHtml(goal)}</div>`);
+  const card = document.createElement('div');
+  card.className = 'msg assistant';
+  card.innerHTML = `<div class="msg-head"><span>MinionS Hybrid</span><span>Decomposing &amp; fanning out to local GPUs...</span></div><div class="msg-body"><span class="meta">Raw files stay local. Running parallel worker subtasks...</span></div>`;
+  log.appendChild(card);
+  log.scrollTop = log.scrollHeight;
+
+  activeRequestController = new AbortController();
+  setStreamingState(true);
+  try {
+    const selectedModel = document.getElementById('chatModel')?.value || null;
+    const r = await fetch('/api/mesh/minions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: activeRequestController.signal,
+      body: JSON.stringify({ workspace: ws, goal, planner_model: selectedModel })
+    });
+    if (!r.ok) {
+      card.querySelector('.msg-body').innerHTML = `<span style="color:var(--red)">${escapeHtml(await r.text())}</span>`;
+      return;
+    }
+    const d = await r.json();
+    card.querySelector('.msg-head').innerHTML = `<span>MinionS Hybrid · Planner: ${escapeHtml(d.planner)}</span><span>${d.wall_seconds}s · ${d.aggregate_tok_s} tok/s</span>`;
+    const subHtml = (d.subtasks || []).map(s =>
+      `<details style="margin-top:6px;padding:8px;background:#080b10;border:1px solid var(--border);border-radius:8px;">
+        <summary class="meta" style="cursor:pointer;"><b>${escapeHtml(s.node)}</b>: ${escapeHtml(s.subtask)} (${s.wall_seconds}s)</summary>
+        <div style="margin-top:6px;">${renderMarkdown(s.answer || s.error || '')}</div>
+      </details>`
+    ).join('');
+    const html = `${renderMarkdown(d.synthesis || '')}${subHtml}`;
+    card.querySelector('.msg-body').innerHTML = html;
+    chatHistory.push({ role: 'user', content: goal }, { role: 'assistant', content: d.synthesis || '', richHtml: html, label: 'MinionS Hybrid', meta: `${d.wall_seconds}s` });
+    saveCurrentSession();
+    toast(`MinionS finished in ${d.wall_seconds}s (${d.aggregate_tok_s} tok/s).`);
+  } catch (e) {
+    card.querySelector('.msg-body').innerHTML = `<span style="color:var(--red)">${escapeHtml(String(e))}</span>`;
+  } finally {
+    activeRequestController = null;
+    setStreamingState(false);
+  }
+  log.scrollTop = log.scrollHeight;
+}
+
+async function runBestOfN() {
+  const ws = document.getElementById('chatWorkspace')?.value;
+  if (!ws) return toast('Choose a project folder first (+ Choose Folder).', 'err');
+  const goal = (document.getElementById('chatInput')?.value || '').trim();
+  if (!goal) return toast('Type a coding/fix goal in the input box first.', 'err');
+  document.getElementById('chatInput').value = '';
+  const model = document.getElementById('chatModel')?.value || 'coder-fast';
+  const log = document.getElementById('chatLog');
+  if (chatHistory.length === 0) log.innerHTML = '';
+  log.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="msg-head"><span>You · Best-of-N Sandbox</span><span>2 Parallel Candidates</span></div>${escapeHtml(goal)}</div>`);
+  const card = document.createElement('div');
+  card.className = 'msg assistant';
+  card.innerHTML = `<div class="msg-head"><span>Best-of-N Verified Patch</span><span>Running 2 isolated Zone 3 sandboxes...</span></div><div class="msg-body"><span class="meta">Testing candidates in parallel...</span></div>`;
+  log.appendChild(card);
+  log.scrollTop = log.scrollHeight;
+
+  activeRequestController = new AbortController();
+  setStreamingState(true);
+  try {
+    const r = await fetch('/api/agent/best-of-n', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: activeRequestController.signal,
+      body: JSON.stringify({ workspace: ws, goal, model, n: 2, max_steps: 6 })
+    });
+    if (!r.ok) {
+      card.querySelector('.msg-body').innerHTML = `<span style="color:var(--red)">${escapeHtml(await r.text())}</span>`;
+      return;
+    }
+    const d = await r.json();
+    const candHtml = (d.candidates || []).map(c =>
+      `<div class="meta" style="margin-top:4px;">Candidate #${c.index + 1} (${escapeHtml(c.routed_node || '')}): <b>${c.passed ? 'PASSED' : 'FAILED/NO EDITS'}</b> · ${c.edits_count || 0} edit(s)</div>`
+    ).join('');
+    let editsHtml = '';
+    if (d.winner && (d.winner.proposed_edits || []).length) {
+      editsHtml = d.winner.proposed_edits.map(e => {
+        const b64 = btoa(unescape(encodeURIComponent(e.content)));
+        const escWs = ws.replace(/'/g, "\\'");
+        const escRel = e.relative_path.replace(/'/g, "\\'");
+        return `<div style="padding:8px;background:#080b10;border:1px solid var(--border);border-radius:8px;margin-top:6px;"><div class="row" style="margin:0;"><code>${escapeHtml(e.relative_path)}</code><button class="btn-sm btn-primary" onclick="applyProposedEdit('${escWs}','${escRel}','${b64}')">Apply Winner to Zone 1</button></div></div>`;
+      }).join('');
+    }
+    const summaryTxt = d.winner ? d.winner.summary : 'No candidate passed verification cleanly.';
+    const html = `${renderMarkdown(summaryTxt)}${candHtml}${editsHtml}`;
+    card.querySelector('.msg-head').innerHTML = `<span>Best-of-N Sandbox</span><span>${d.wall_seconds}s · Winner: ${d.winner_index != null ? '#' + (d.winner_index + 1) : 'None'}</span>`;
+    card.querySelector('.msg-body').innerHTML = html;
+    chatHistory.push({ role: 'user', content: goal }, { role: 'assistant', content: summaryTxt, richHtml: html, label: 'Best-of-N Sandbox', meta: `${d.wall_seconds}s` });
+    saveCurrentSession();
+  } catch (e) {
+    card.querySelector('.msg-body').innerHTML = `<span style="color:var(--red)">${escapeHtml(String(e))}</span>`;
+  } finally {
+    activeRequestController = null;
+    setStreamingState(false);
+  }
+  log.scrollTop = log.scrollHeight;
 }
 
 const CREATE_INTENT_RE = /\b(create|build|make|scaffold|generate|implement|refactor|fix|set up|setup|write\s+(a|an|the)?\s*(script|file|app|game|server|test|page|component|module|api|bot|cli|site|website|project)|run\s+tests)\b/i;
@@ -396,8 +664,23 @@ function renderMarkdown(md) {
     const lines = p.split('\n');
     const out = [];
     let inList = false;
-    for (const rawLine of lines) {
+    let i = 0;
+    while (i < lines.length) {
+      const rawLine = lines[i];
       const trimmed = rawLine.trim();
+      if (trimmed.startsWith('|') && trimmed.endsWith('|') && i + 1 < lines.length && /^\|[\s:|\-]+\|$/.test(lines[i + 1].trim())) {
+        if (inList) { out.push('</ul>'); inList = false; }
+        const parseRow = (r) => r.trim().slice(1, -1).split('|').map(c => formatInline(c.trim()));
+        const headers = parseRow(trimmed);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim().startsWith('|') && lines[i].trim().endsWith('|')) {
+          rows.push(parseRow(lines[i]));
+          i++;
+        }
+        out.push(`<table class="md-table"><thead><tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table>`);
+        continue;
+      }
       if (/^---+$/.test(trimmed)) {
         if (inList) { out.push('</ul>'); inList = false; }
         out.push('<hr style="border:none;border-top:1px solid var(--border);margin:8px 0;"/>');
@@ -420,6 +703,7 @@ function renderMarkdown(md) {
         if (inList) { out.push('</ul>'); inList = false; }
         out.push(trimmed ? `<div style="margin:3px 0;">${formatInline(rawLine)}</div>` : '<div style="height:6px;"></div>');
       }
+      i++;
     }
     if (inList) out.push('</ul>');
     return out.join('');
@@ -857,7 +1141,13 @@ async function refresh() {
                 <div class="bar"><div style="width:${pct}%"></div></div>
                 <div class="meta" style="margin-top:-6px;margin-bottom:8px;">Utilization: ${g.utilization_pct}% · ${ccTag}Best: <b>${fmts}</b></div>`;
       }).join('');
-      const srvs = (n.discovered_servers || []).map(s => `<span class="badge IDLE">${escapeHtml(s.label)} (${(s.models || []).length})</span>`).join(' ');
+      const srvs = (n.discovered_servers || []).map(s => {
+        if (s.auth_required) {
+          const escEp = s.endpoint.replace(/'/g, "\\'");
+          return `<span class="badge BUSY">${escapeHtml(s.label)} · Auth Required</span> <button class="btn-sm" style="padding:1px 6px;font-size:11px;" onclick="setRuntimeToken('${escEp}')">Set Token</button>`;
+        }
+        return `<span class="badge IDLE">${escapeHtml(s.label)} (${(s.models || []).length})</span>`;
+      }).join(' ');
       const apps = (n.detected_agents || []).filter(a => a.kind !== 'cli').map(a => escapeHtml(a.label)).join(', ');
       return `<div class="panel" style="margin-bottom:0">
         <div class="row" style="margin-bottom:6px">
@@ -976,7 +1266,8 @@ async function loadWorkspaceInspector() {
   const r = await fetch('/api/workspace/tree?workspace=' + encodeURIComponent(ws));
   if (!r.ok) { treeEl.textContent = await r.text(); return; }
   const data = await r.json();
-  treeEl.innerHTML = (data.files || []).map(f => {
+  latestWorkspaceFiles = data.files || [];
+  treeEl.innerHTML = latestWorkspaceFiles.map(f => {
     const esc = f.path.replace(/'/g, "\\'");
     return `<div class="file-row" onclick="previewFile('${esc}')"><span>${escapeHtml(f.path)}</span><span class="meta">${fmtBytes(f.size)}</span></div>`;
   }).join('') || 'Empty folder.';
@@ -997,15 +1288,27 @@ async function previewFile(rel) {
 function attachCurrentFile() {
   if (!currentPreviewFile) return;
   attachedContext = currentPreviewFile;
-  const bar = document.getElementById('attachedContextBar');
-  bar.style.display = 'flex';
-  bar.innerHTML = `<span>Attached: <b>${escapeHtml(attachedContext.path)}</b></span> <button class="btn-sm btn-ghost" onclick="clearAttachment()">Remove</button>`;
+  renderAttachedBar();
   toast('Attached ' + attachedContext.path);
 }
 
 function clearAttachment() {
   attachedContext = null;
-  document.getElementById('attachedContextBar').style.display = 'none';
+  attachedImages = [];
+  renderAttachedBar();
+}
+
+async function setRuntimeToken(endpoint) {
+  const token = prompt(`Enter Bearer API token for ${endpoint}:`);
+  if (token == null) return;
+  const r = await fetch('/api/runtimes/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key: endpoint, token: token.trim() })
+  });
+  if (!r.ok) return toast('Failed saving token: ' + await r.text(), 'err');
+  toast('Saved runtime Bearer token. Probing workers...');
+  await refresh();
 }
 
 async function refreshInspectorDiff() {
@@ -1122,9 +1425,11 @@ async function sendMessage() {
     const renderStepHtml = (s) =>
       `<details style="margin:6px 0;"><summary class="meta" style="cursor:pointer;"><b>Step ${s.step}:</b> <code>${escapeHtml(s.tool)}</code> ${escapeHtml(JSON.stringify(s.args))}</summary><pre class="code-box" style="margin-top:4px;">${escapeHtml(s.output_preview)}</pre></details>`;
 
+    activeRunId = 'run-' + Date.now().toString(36);
     activeRequestController = new AbortController();
     setStreamingState(true);
     try {
+      const gen = getGenSettings();
       const resp = await fetch('/api/agent/run-stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1135,7 +1440,9 @@ async function sendMessage() {
           model,
           max_steps: 6,
           auto_escalate_frontier: false,
-          permission_mode: permMode
+          permission_mode: permMode,
+          run_id: activeRunId,
+          test_gated_escalate: gen.test_gated_escalate
         })
       });
       if (!resp.ok) {
@@ -1212,7 +1519,8 @@ async function sendMessage() {
         : '';
       const escBadge = res.escalated_to ? ` · <span class="badge POOL">Escalated → ${escapeHtml(res.escalated_to)}</span>` : '';
       headEl.innerHTML = `<span>Autonomous Agent · ${escapeHtml(res.routed_node)}${escBadge}${appliedBadge}</span><span>${(res.steps || []).length} steps · Cleaned: ${res.sandbox_cleaned_up}</span>`;
-      bodyEl.innerHTML = `${renderMarkdown(res.summary)}${stepsHtml}${artifactsHtml}${editsHtml}`;
+      const richHtml = `${renderMarkdown(res.summary)}${stepsHtml}${artifactsHtml}${editsHtml}`;
+      bodyEl.innerHTML = richHtml;
       const pB64 = btoa(unescape(encodeURIComponent(raw)));
       const rB64 = btoa(unescape(encodeURIComponent(res.summary || '')));
       agentEl.insertAdjacentHTML('beforeend',
@@ -1225,7 +1533,8 @@ async function sendMessage() {
         await loadWorkspaceInspector();
         await refreshInspectorDiff();
       }
-      chatHistory.push({ role: 'user', content: raw }, { role: 'assistant', content: res.summary });
+      chatHistory.push({ role: 'user', content: raw }, { role: 'assistant', content: res.summary, richHtml, label: `Autonomous Agent · ${res.routed_node}`, meta: `${(res.steps || []).length} steps` });
+      saveCurrentSession();
     } catch (e) {
       if (e && e.name === 'AbortError') {
         bodyEl.insertAdjacentHTML('beforeend', `<div class="meta" style="margin-top:6px;color:var(--amber);">Stopped by user.</div>`);
@@ -1243,12 +1552,15 @@ async function sendMessage() {
   const fullContent = attachedContext
     ? `File: ${attachedContext.path}\n\`\`\`\n${attachedContext.content}\n\`\`\`\n\n${raw}`
     : raw;
+  const userContentPayload = attachedImages.length
+    ? [{ type: 'text', text: fullContent }, ...attachedImages.map(im => ({ type: 'image_url', image_url: { url: im.dataUrl } }))]
+    : fullContent;
   clearAttachment();
 
   const log = document.getElementById('chatLog');
   if (chatHistory.length === 0) log.innerHTML = '';
   const userIdx = chatHistory.length;
-  chatHistory.push({ role: 'user', content: fullContent });
+  chatHistory.push({ role: 'user', content: userContentPayload });
   saveCurrentSession();
 
   log.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="msg-head"><span>You · ${escapeHtml(model)}</span><button class="btn-sm btn-ghost" onclick="editAndRerun(${userIdx})">Edit &amp; Re-run</button></div>${escapeHtml(raw)}</div>`);

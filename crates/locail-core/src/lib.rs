@@ -46,6 +46,8 @@ pub struct DiscoveredServer {
     pub models: Vec<String>,
     #[serde(default)]
     pub loaded_models: Vec<String>,
+    #[serde(default)]
+    pub auth_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -25,6 +25,12 @@ pub struct AgentRunRequest {
     /// "sandbox" (default) | "auto_apply_verified" | "direct"
     #[serde(default = "default_permission_mode")]
     pub permission_mode: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub test_gated_escalate: bool,
+    #[serde(default)]
+    pub temperature: Option<f32>,
 }
 
 fn default_agent_model() -> String {
@@ -178,7 +184,7 @@ pub async fn run_autonomous_agent(
     http: &reqwest::Client,
     req: &AgentRunRequest,
 ) -> Result<AgentRunResult> {
-    run_autonomous_agent_with_events(config, registry, zones, learning, mcp_registry, http, req, None).await
+    run_autonomous_agent_with_events(config, registry, zones, learning, mcp_registry, http, req, None, None).await
 }
 
 pub async fn run_autonomous_agent_with_events(
@@ -190,6 +196,7 @@ pub async fn run_autonomous_agent_with_events(
     http: &reqwest::Client,
     req: &AgentRunRequest,
     event_tx: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+    mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<AgentRunResult> {
     let local_node = registry.local.read().await.clone();
     let requested_cli = local_node
@@ -368,16 +375,18 @@ pub async fn run_autonomous_agent_with_events(
 You must solve the user's goal step-by-step using ONE tool call per turn.
 Prefer native function/tool calls when available; otherwise respond with ONLY ONE JSON object (no markdown fences, no <think> prose, NEVER multiple JSON objects):
 1. {{"tool":"list_files","args":{{}}}}
-2. {{"tool":"read_file","args":{{"path":"relative/path"}}}}
-3. {{"tool":"edit_file","args":{{"path":"relative/path","target":"exact old text","replacement":"new text"}}}}
-4. {{"tool":"write_file","args":{{"path":"relative/path","content":"full file text"}}}}
-5. {{"tool":"run_command","args":{{"cmd":"shell command to run tests, python scripts, or playwright"}}}}
-6. {{"tool":"open_browser","args":{{"url":"https://example.com"}}}}
-7. {{"tool":"fetch_url","args":{{"url":"https://example.com"}}}}
-8. {{"tool":"mcp_call","args":{{"server":"server_id","tool":"tool_name","arguments":{{}}}}}}
-9. {{"tool":"finish","args":{{"summary":"concise summary of what was done and verified"}}}}
+2. {{"tool":"read_file","args":{{"path":"relative/path","start_line":1,"end_line":200}}}}
+3. {{"tool":"grep_search","args":{{"query":"symbol or text","glob":"optional ext e.g. rs"}}}}
+4. {{"tool":"scout_repo","args":{{"question":"focused question to isolate context"}}}}
+5. {{"tool":"edit_file","args":{{"path":"relative/path","target":"exact old text","replacement":"new text"}}}}
+6. {{"tool":"write_file","args":{{"path":"relative/path","content":"full file text"}}}}
+7. {{"tool":"run_command","args":{{"cmd":"shell command to run tests, python scripts, or playwright"}}}}
+8. {{"tool":"open_browser","args":{{"url":"https://example.com"}}}}
+9. {{"tool":"fetch_url","args":{{"url":"https://example.com"}}}}
+10. {{"tool":"mcp_call","args":{{"server":"server_id","tool":"tool_name","arguments":{{}}}}}}
+11. {{"tool":"finish","args":{{"summary":"concise summary of what was done and verified"}}}}
 
-Prefer `edit_file` for surgical edits. Always verify edits with `run_command` when appropriate before calling `finish`."#,
+Prefer `grep_search` + line-ranged `read_file` before editing, and `edit_file` for surgical edits. Always verify edits with `run_command` when appropriate before calling `finish`."#,
         mode_desc
     );
 
@@ -390,6 +399,11 @@ Prefer `edit_file` for surgical edits. Always verify edits with `run_command` wh
     if !enabled_mcp.is_empty() {
         system_prompt.push_str("\n\nConfigured MCP servers available via `mcp_call`:\n");
         system_prompt.push_str(&enabled_mcp.join("\n"));
+    }
+
+    if let Some(ws_rules) = crate::load_workspace_instructions(&req.workspace) {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&ws_rules);
     }
 
     if let Some(pb) = learning.playbook_for_intent(workflow_intent.as_str()) {
@@ -421,28 +435,47 @@ Prefer `edit_file` for surgical edits. Always verify edits with `run_command` wh
     let mut modified_paths: Vec<String> = Vec::new();
     let mut final_summary = String::new();
     let mut any_cmd_failed = false;
+    let mut last_failed_output = String::new();
     let mut nudged_tool_use = false;
     let mut created_checkpoint = false;
     let max_steps = req.max_steps.clamp(1, 12);
     let tools_schema = build_agent_tools_schema();
+    let temp = req.temperature.unwrap_or(0.1);
 
     for step_idx in 1..=max_steps {
+        if let Some(ref rx) = cancel_rx {
+            if *rx.borrow() {
+                final_summary = format!("Stopped by user after {} step(s).", steps.len());
+                break;
+            }
+        }
         let payload = json!({
             "model": resolved_model,
             "messages": messages,
             "tools": tools_schema,
             "tool_choice": "auto",
-            "temperature": 0.1,
+            "temperature": temp,
             "max_tokens": 8192,
             "stream": false
         });
-        let resp = http
-            .post(&llm_url)
-            .json(&payload)
-            .send()
-            .await
-            .with_context(|| format!("failed calling local LLM at {}", llm_url))?
-            .error_for_status()?;
+        let resp = if let Some(ref mut rx) = cancel_rx {
+            tokio::select! {
+                _ = rx.changed() => {
+                    final_summary = format!("Stopped by user after {} step(s).", steps.len());
+                    break;
+                }
+                r = http.post(&llm_url).json(&payload).send() => {
+                    r.with_context(|| format!("failed calling local LLM at {}", llm_url))?.error_for_status()?
+                }
+            }
+        } else {
+            http.post(&llm_url)
+                .json(&payload)
+                .send()
+                .await
+                .with_context(|| format!("failed calling local LLM at {}", llm_url))?
+                .error_for_status()?
+        };
         let body: Value = resp.json().await?;
         let reply = body
             .pointer("/choices/0/message/content")
@@ -525,6 +558,7 @@ Prefer `edit_file` for surgical edits. Always verify edits with `run_command` wh
         };
         if tool == "run_command" && tool_output.starts_with("exit_code=") && !tool_output.starts_with("exit_code=0") {
             any_cmd_failed = true;
+            last_failed_output = tool_output.chars().take(1800).collect();
         }
         let preview: String = tool_output.chars().take(1500).collect();
 
@@ -609,6 +643,36 @@ Prefer `edit_file` for surgical edits. Always verify edits with `run_command` wh
 
     // Harvest any newly generated visual artifacts (Playwright screenshots, matplotlib plots)
     let artifacts = harvest_visual_artifacts(zones, &run_id, &exec_root, &pre_existing_images);
+
+    // Test-gated escalation: if local verification failed and caller enabled `test_gated_escalate`,
+    // send ONLY the compact diffs + failing test traceback to the frontier CLI inside the sandbox.
+    if req.test_gated_escalate && any_cmd_failed && !read_only_intent {
+        if let Some(cli) = fallback_cli {
+            let diffs: String = proposed_edits
+                .iter()
+                .map(|e| format!("File: {}\n{}", e.relative_path, e.diff_preview))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let esc_goal = format!(
+                "Local tests failed after attempting: {}\n\nCompact Diffs:\n{}\n\nFailing Command Output:\n{}\n\nFix the remaining failure and re-run verification.",
+                req.goal,
+                if diffs.is_empty() { "(no edits yet)".to_string() } else { diffs },
+                last_failed_output
+            );
+            let mut esc_req = req.clone();
+            esc_req.goal = esc_goal;
+            let _ = sandbox_opt.as_mut().map(|s| s.cleanup_now());
+            return run_frontier_cli_agent(
+                zones,
+                &cli.id,
+                &cli.binary_or_path,
+                &esc_req,
+                Some(format!("{} (test-gated)", cli.id)),
+            )
+            .await;
+        }
+    }
+
     let cleaned_up = sandbox_opt.as_mut().map(|s| s.cleanup_now()).unwrap_or(true);
 
     // If local GPU model made zero edits and caller enabled frontier auto-escalation,
@@ -798,9 +862,135 @@ async fn execute_sandbox_tool(
             if rel.is_empty() || rel.contains("..") {
                 return "Error: invalid path".into();
             }
+            let start_line = args
+                .get("start_line")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .max(1) as usize;
+            let end_line = args
+                .get("end_line")
+                .and_then(|v| v.as_u64())
+                .unwrap_or((start_line + 199) as u64)
+                .max(start_line as u64) as usize;
             match tokio::fs::read_to_string(root.join(rel)).await {
-                Ok(c) => c.chars().take(12000).collect(),
+                Ok(c) => {
+                    let lines: Vec<&str> = c.lines().collect();
+                    let total = lines.len();
+                    if total == 0 {
+                        return "(empty file)".into();
+                    }
+                    let from = (start_line - 1).min(total);
+                    let to = end_line.min(total);
+                    let mut out: String = lines[from..to]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| format!("L{}: {}", from + i + 1, l))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if out.len() > 12000 {
+                        out = out.chars().take(12000).collect();
+                    }
+                    format!("{}\n(showing lines {}-{} of {})", out, from + 1, to, total)
+                }
                 Err(e) => format!("Error reading {}: {}", rel, e),
+            }
+        }
+        "grep_search" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let glob_ext = args.get("glob").and_then(|v| v.as_str()).unwrap_or("").trim().trim_start_matches('.').to_ascii_lowercase();
+            if query.is_empty() {
+                return "Error: grep_search requires a non-empty query".into();
+            }
+            let q_lower = query.to_ascii_lowercase();
+            let skip = [".git", "target", "node_modules", ".venv", "dist", "__pycache__"];
+            let mut hits = Vec::new();
+            for entry in WalkDir::new(root)
+                .max_depth(5)
+                .into_iter()
+                .filter_entry(|e| {
+                    let name = e.file_name().to_string_lossy();
+                    !(e.file_type().is_dir() && skip.contains(&name.as_ref()))
+                })
+                .flatten()
+            {
+                if hits.len() >= 60 {
+                    break;
+                }
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                if !glob_ext.is_empty() {
+                    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                    if ext != glob_ext {
+                        continue;
+                    }
+                }
+                let Ok(content) = std::fs::read_to_string(p) else {
+                    continue;
+                };
+                let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+                for (idx, line) in content.lines().enumerate() {
+                    if line.to_ascii_lowercase().contains(&q_lower) {
+                        let snippet: String = line.trim().chars().take(160).collect();
+                        hits.push(format!("{}:{}: {}", rel, idx + 1, snippet));
+                        if hits.len() >= 60 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if hits.is_empty() {
+                format!("No matches for '{}'", query)
+            } else {
+                hits.join("\n")
+            }
+        }
+        "scout_repo" => {
+            let question = args.get("question").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let skip = [".git", "target", "node_modules", ".venv", "dist", "__pycache__"];
+            let words: Vec<String> = question
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|w| w.len() >= 3)
+                .map(|w| w.to_ascii_lowercase())
+                .take(6)
+                .collect();
+            let mut hits = Vec::new();
+            for entry in WalkDir::new(root)
+                .max_depth(5)
+                .into_iter()
+                .filter_entry(|e| {
+                    let name = e.file_name().to_string_lossy();
+                    !(e.file_type().is_dir() && skip.contains(&name.as_ref()))
+                })
+                .flatten()
+            {
+                if hits.len() >= 25 {
+                    break;
+                }
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Ok(content) = std::fs::read_to_string(p) else {
+                    continue;
+                };
+                let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+                for (idx, line) in content.lines().enumerate() {
+                    let lower = line.to_ascii_lowercase();
+                    if words.iter().any(|w| lower.contains(w)) {
+                        let snippet: String = line.trim().chars().take(140).collect();
+                        hits.push(format!("{}:{}: {}", rel, idx + 1, snippet));
+                        if hits.len() >= 25 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if hits.is_empty() {
+                "Scout found no matching lines.".into()
+            } else {
+                format!("Scout digest for '{}':\n{}", question, hits.join("\n"))
             }
         }
         "edit_file" => {
@@ -940,7 +1130,9 @@ async fn execute_sandbox_tool(
 fn build_agent_tools_schema() -> Value {
     json!([
         { "type": "function", "function": { "name": "list_files", "description": "List files in the project workspace", "parameters": { "type": "object", "properties": {} } } },
-        { "type": "function", "function": { "name": "read_file", "description": "Read a file from the workspace", "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] } } },
+        { "type": "function", "function": { "name": "read_file", "description": "Read a line-numbered range from a file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "start_line": { "type": "integer" }, "end_line": { "type": "integer" } }, "required": ["path"] } } },
+        { "type": "function", "function": { "name": "grep_search", "description": "Search for text across workspace files with file:line hits", "parameters": { "type": "object", "properties": { "query": { "type": "string" }, "glob": { "type": "string" } }, "required": ["query"] } } },
+        { "type": "function", "function": { "name": "scout_repo", "description": "Read-only context-isolated repo scout returning compact file:line hits", "parameters": { "type": "object", "properties": { "question": { "type": "string" } }, "required": ["question"] } } },
         { "type": "function", "function": { "name": "edit_file", "description": "Surgical search/replace edit in a file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "target": { "type": "string" }, "replacement": { "type": "string" } }, "required": ["path", "target", "replacement"] } } },
         { "type": "function", "function": { "name": "write_file", "description": "Write or overwrite a file", "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" } }, "required": ["path", "content"] } } },
         { "type": "function", "function": { "name": "run_command", "description": "Run a shell command inside the workspace", "parameters": { "type": "object", "properties": { "cmd": { "type": "string" } }, "required": ["cmd"] } } },
@@ -1204,6 +1396,26 @@ mod tests {
         let html = "<html><body><h1>Hello</h1><p>World &amp; AI</p></body></html>";
         let plain = strip_html_tags(html);
         assert_eq!(plain, "Hello World &amp; AI");
+    }
+
+    #[tokio::test]
+    async fn grep_search_and_ranged_read_file_work() {
+        let base = std::env::temp_dir().join(format!("locail-grep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("sample.py"), "def alpha():\n    return 1\ndef beta():\n    return 42\n").unwrap();
+        let http = reqwest::Client::new();
+        let mcp = McpRegistry::new(&base);
+        let mut modified = Vec::new();
+
+        let hits = execute_sandbox_tool(&base, "grep_search", &json!({"query": "beta", "glob": "py"}), &mut modified, &http, &mcp).await;
+        assert!(hits.contains("sample.py:3: def beta():"));
+
+        let slice = execute_sandbox_tool(&base, "read_file", &json!({"path": "sample.py", "start_line": 2, "end_line": 3}), &mut modified, &http, &mcp).await;
+        assert!(slice.contains("L2:     return 1"));
+        assert!(slice.contains("L3: def beta():"));
+        assert!(!slice.contains("L1:"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

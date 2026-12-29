@@ -275,3 +275,40 @@ code { font-family: var(--mono); font-size: 12px; background: #070a0e; padding: 
 .toast.ok { border-left: 3px solid var(--emerald); }
 .toast.err { border-left: 3px solid var(--red); }
 @keyframes slideIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+
+/* Markdown Tables */
+.md-table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 12.5px; }
+.md-table th, .md-table td { border: 1px solid var(--border-strong); padding: 6px 9px; text-align: left; }
+.md-table th { background: rgba(255,255,255,0.04); font-weight: 600; }
+
+/* Sidebar Recent Chats */
+.sidebar-chats-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 10px 6px; }
+.sidebar-chats { max-height: 185px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; margin-bottom: 10px; }
+.sidebar-chat-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 6px 10px; border-radius: 7px; font-size: 12px; color: var(--muted);
+  cursor: pointer; border: 1px solid transparent;
+}
+.sidebar-chat-item:hover { background: rgba(255,255,255,0.04); color: var(--text); }
+.sidebar-chat-item.active { background: var(--card); border-color: var(--border-strong); color: var(--text); font-weight: 600; }
+.sidebar-chat-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+
+/* Tools Dropdown & @file Popup */
+.tools-menu-wrap { position: relative; }
+.tools-dropdown {
+  position: absolute; right: 0; top: calc(100% + 6px); min-width: 225px; z-index: 200;
+  background: var(--panel); border: 1px solid var(--border-strong); border-radius: 10px;
+  padding: 6px; box-shadow: 0 12px 36px rgba(0,0,0,0.55); display: none; flex-direction: column; gap: 4px;
+}
+.tools-dropdown.open { display: flex; }
+.tools-dropdown button { text-align: left; width: 100%; justify-content: flex-start; }
+
+.at-popup {
+  position: relative; background: var(--panel); border: 1px solid var(--border-strong);
+  border-radius: 10px; padding: 6px; margin-bottom: 6px; max-height: 180px; overflow-y: auto;
+  display: none; flex-direction: column; gap: 2px;
+}
+.ctx-meter {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  font-size: 11px; color: var(--muted); padding: 4px 4px 0; font-family: var(--mono);
+}

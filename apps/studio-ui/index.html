@@ -16,7 +16,7 @@
         </div>
         <div>
           <div class="brand-name">locAIl Studio</div>
-          <div class="brand-sub" id="appVersion">v0.18.1 · MIT</div>
+          <div class="brand-sub" id="appVersion">v0.19.0 · MIT</div>
         </div>
       </div>
 
@@ -47,6 +47,12 @@
           <span>Folders &amp; Connect</span>
         </button>
       </nav>
+
+      <div class="sidebar-chats-head">
+        <span class="nav-label" style="padding:0;">Recent Chats</span>
+        <button class="btn-sm btn-ghost" style="padding:2px 6px;font-size:11px;" onclick="newChatSession()">+ New</button>
+      </div>
+      <div id="sidebarChatsList" class="sidebar-chats"></div>
 
       <div class="sidebar-footer">
         <div class="cluster-card">
@@ -91,13 +97,16 @@
               </select>
               <button class="btn-sm" onclick="pickNativeFolder(true)" title="Open native OS folder picker">+ Choose Folder</button>
             </div>
-            <select id="chatSessionSelect" class="select-pill" onchange="switchChatSession(this.value)" title="Switch saved chat session" style="max-width:170px;">
-              <option value="">Current Chat</option>
-            </select>
-            <button class="btn-sm" onclick="runMeshDeepReview()" title="Run 3 parallel review lenses across all idle GPUs + synthesizer merge">Mesh Deep Review</button>
-            <button class="btn-ghost btn-sm" onclick="toggleGenSettings()" title="Temperature, Max Tokens &amp; System Prompt">Settings</button>
+            <div class="tools-menu-wrap">
+              <button class="btn-sm" onclick="toggleToolsMenu()" title="Multi-GPU Workflows &amp; Chat Settings">Tools ▾</button>
+              <div id="toolsDropdown" class="tools-dropdown">
+                <button class="btn-sm btn-ghost" onclick="closeToolsMenu();runMeshDeepReview()">Mesh Deep Review (3 Lenses)</button>
+                <button class="btn-sm btn-ghost" onclick="closeToolsMenu();runMinionsHybrid()">MinionS Hybrid (Plan + Local)</button>
+                <button class="btn-sm btn-ghost" onclick="closeToolsMenu();runBestOfN()">Best-of-N Verified Patch</button>
+                <button class="btn-sm btn-ghost" onclick="closeToolsMenu();toggleGenSettings()">Generation Settings</button>
+              </div>
+            </div>
             <button class="btn-ghost btn-sm" onclick="toggleInspector()">Inspector</button>
-            <button class="btn-ghost btn-sm" onclick="newChatSession()">+ New Chat</button>
           </div>
         </div>
 
@@ -108,7 +117,10 @@
           <label class="meta" style="display:flex;align-items:center;gap:6px;">Max Tokens:
             <input id="genMaxTokens" type="number" step="256" min="128" max="16384" value="4096" style="width:82px;" onchange="saveGenSettings()" />
           </label>
-          <label class="meta" style="display:flex;align-items:center;gap:6px;flex:1;min-width:220px;">System Prompt:
+          <label class="meta" style="display:flex;align-items:center;gap:6px;">
+            <input id="genTestEscalate" type="checkbox" onchange="saveGenSettings()" /> Test-Gated Escalation
+          </label>
+          <label class="meta" style="display:flex;align-items:center;gap:6px;flex:1;min-width:200px;">System Prompt:
             <input id="genSystemPrompt" placeholder="Optional custom instructions for this chat..." style="flex:1;" onchange="saveGenSettings()" />
           </label>
           <button class="btn-sm btn-danger" onclick="deleteCurrentSession()" title="Delete current saved chat">Delete Chat</button>
@@ -173,11 +185,16 @@
                   <button class="btn-sm" onclick="applyClarify('Propose a plan with options and tradeoffs before editing: ')">Plan First</button>
                 </div>
               </div>
+              <div id="atFilePopup" class="at-popup"></div>
               <div id="attachedContextBar" class="attached-bar" style="display:none;"></div>
-              <div class="composer">
-                <textarea id="chatInput" placeholder="Message locAIl... (⌘/Ctrl + Enter to send)" oninput="checkAgentSuggestion()" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter')sendMessage()"></textarea>
+              <div class="composer" ondragover="event.preventDefault()" ondrop="handleComposerDrop(event)">
+                <textarea id="chatInput" placeholder="Message locAIl... (@file to attach, paste/drop image, /review, ⌘/Ctrl+Enter)" oninput="handleComposerInput()" onpaste="handleComposerPaste(event)" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter')sendMessage()"></textarea>
                 <button id="sendBtn" class="btn-primary send-btn" onclick="sendMessage()">Send</button>
                 <button id="stopBtn" class="btn-danger send-btn" style="display:none;" onclick="stopGeneration()">Stop</button>
+              </div>
+              <div class="ctx-meter">
+                <span id="ctxMeterLabel">~0 / 32k tok</span>
+                <button class="btn-sm btn-ghost" style="padding:1px 7px;font-size:11px;" onclick="compactChatHistory()">Compact</button>
               </div>
             </div>
           </div>
