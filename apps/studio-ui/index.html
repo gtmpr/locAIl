@@ -16,7 +16,7 @@
         </div>
         <div>
           <div class="brand-name">locAIl Studio</div>
-          <div class="brand-sub" id="appVersion">v0.16.0 · MIT</div>
+          <div class="brand-sub" id="appVersion">v0.17.0 · MIT</div>
         </div>
       </div>
 
@@ -91,6 +91,7 @@
               </select>
               <button class="btn-sm" onclick="pickNativeFolder(true)" title="Open native OS folder picker">+ Choose Folder</button>
             </div>
+            <button class="btn-sm" onclick="runMeshDeepReview()" title="Run 3 parallel review lenses across all idle GPUs + synthesizer merge">Mesh Deep Review</button>
             <button class="btn-ghost btn-sm" onclick="toggleInspector()">Inspector</button>
             <button class="btn-ghost btn-sm" onclick="clearChat()">New Chat</button>
           </div>
@@ -137,6 +138,21 @@
                 <div style="display:flex;gap:6px;flex-shrink:0;">
                   <button class="btn-sm btn-primary" onclick="switchToAgentFromBanner()">Switch to Agent</button>
                   <button class="btn-sm btn-ghost" onclick="dismissAgentSuggest()">Dismiss</button>
+                </div>
+              </div>
+              <div id="deepReviewSuggestBanner" class="setup-banner" style="display:none;align-items:center;justify-content:space-between;gap:10px;">
+                <span class="meta">Want a multi-angle audit across your idle GPUs? Run <b>Mesh Deep Review</b> (Product/UX + Architecture/Security + Code/Tests + Synthesizer).</span>
+                <div style="display:flex;gap:6px;flex-shrink:0;">
+                  <button class="btn-sm btn-primary" onclick="runMeshDeepReview()">Run Mesh Deep Review</button>
+                  <button class="btn-sm btn-ghost" onclick="document.getElementById('deepReviewSuggestBanner').style.display='none'">Dismiss</button>
+                </div>
+              </div>
+              <div id="clarifyBanner" class="setup-banner" style="display:none;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <span class="meta">Quick prompt — pick what you'd like first:</span>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <button class="btn-sm" onclick="applyClarify('Explain and analyze how this currently works (read-only): ')">Explain &amp; Analyze</button>
+                  <button class="btn-sm" onclick="applyClarify('Review and audit this for bugs, edge cases, and security issues (read-only): ')">Review &amp; Audit</button>
+                  <button class="btn-sm" onclick="applyClarify('Propose a plan with options and tradeoffs before editing: ')">Plan First</button>
                 </div>
               </div>
               <div id="attachedContextBar" class="attached-bar" style="display:none;"></div>

@@ -27,13 +27,88 @@ function stopGeneration() {
 }
 
 const CREATE_INTENT_RE = /\b(create|build|make|scaffold|generate|implement|refactor|fix|set up|setup|write\s+(a|an|the)?\s*(script|file|app|game|server|test|page|component|module|api|bot|cli|site|website|project)|run\s+tests)\b/i;
+const DEEP_REVIEW_RE = /\b(review all|audit|deep review|understand the code|codebase review|inspect all|full review)\b/i;
+const AMBIGUOUS_RE = /^(improve this|make it better|fix this|fix it|check this|help|optimize this|clean this up|update this)$/i;
 
 function checkAgentSuggestion() {
-  const banner = document.getElementById('agentSuggestBanner');
-  if (!banner) return;
   const val = (document.getElementById('chatInput')?.value || '').trim();
-  const shouldShow = chatMode === 'chat' && !agentSuggestDismissed && val.length >= 12 && CREATE_INTENT_RE.test(val);
-  banner.style.display = shouldShow ? 'flex' : 'none';
+  const agentBanner = document.getElementById('agentSuggestBanner');
+  if (agentBanner) {
+    const showAgent = chatMode === 'chat' && !agentSuggestDismissed && val.length >= 12 && CREATE_INTENT_RE.test(val) && !DEEP_REVIEW_RE.test(val);
+    agentBanner.style.display = showAgent ? 'flex' : 'none';
+  }
+  const reviewBanner = document.getElementById('deepReviewSuggestBanner');
+  if (reviewBanner) {
+    const hasWs = !!(document.getElementById('chatWorkspace')?.value);
+    reviewBanner.style.display = hasWs && DEEP_REVIEW_RE.test(val) ? 'flex' : 'none';
+  }
+  const clarifyBanner = document.getElementById('clarifyBanner');
+  if (clarifyBanner) {
+    clarifyBanner.style.display = AMBIGUOUS_RE.test(val) ? 'flex' : 'none';
+  }
+}
+
+function applyClarify(prefix) {
+  const input = document.getElementById('chatInput');
+  if (!input) return;
+  input.value = prefix + input.value.trim();
+  document.getElementById('clarifyBanner').style.display = 'none';
+  input.focus();
+}
+
+async function runMeshDeepReview() {
+  const ws = document.getElementById('chatWorkspace')?.value;
+  if (!ws) {
+    toast('Choose a project folder first (+ Choose Folder in top bar).', 'err');
+    return;
+  }
+  const focus = (document.getElementById('chatInput')?.value || '').trim();
+  const rb = document.getElementById('deepReviewSuggestBanner');
+  if (rb) rb.style.display = 'none';
+  const log = document.getElementById('chatLog');
+  if (chatHistory.length === 0) log.innerHTML = '';
+  log.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="msg-head"><span>You · Mesh Deep Review</span><span>3 Parallel Lenses</span></div>${escapeHtml(focus || 'Run 3-lens parallel deep review on ' + ws)}</div>`);
+  const card = document.createElement('div');
+  card.className = 'msg assistant';
+  card.innerHTML = `<div class="msg-head"><span>Mesh Deep Review</span><span>Fanning out 3 lenses across idle GPUs...</span></div><div class="msg-body"><span class="meta">Running Product/UX, Architecture/Security, and Code/Tests lenses in parallel + Synthesizer merge...</span></div>`;
+  log.appendChild(card);
+  log.scrollTop = log.scrollHeight;
+
+  activeRequestController = new AbortController();
+  setStreamingState(true);
+  try {
+    const r = await fetch('/api/mesh/deep-review', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: activeRequestController.signal,
+      body: JSON.stringify({ workspace: ws, focus: focus || null })
+    });
+    if (!r.ok) {
+      card.querySelector('.msg-body').innerHTML = `<span style="color:var(--red)">${escapeHtml(await r.text())}</span>`;
+      return;
+    }
+    const d = await r.json();
+    const workersMeta = (d.workers_used || []).map(w => `${w.node} (${w.tasks_completed} lens · ${w.avg_tok_s} tok/s)`).join(' + ');
+    card.querySelector('.msg-head').innerHTML = `<span>Mesh Deep Review · ${escapeHtml(workersMeta)}</span><span>${d.wall_seconds}s · ${d.aggregate_tok_s} tok/s</span>`;
+    const lensesHtml = (d.lenses || []).map(l =>
+      `<details style="margin-top:8px;padding:8px;background:#080b10;border:1px solid var(--border);border-radius:8px;">
+        <summary class="meta" style="cursor:pointer;"><b>${escapeHtml(l.title)}</b> → ${escapeHtml(l.node)} (${l.wall_seconds}s · ${l.completion_tokens} tok)</summary>
+        <div style="margin-top:6px;">${renderMarkdown(l.content || l.error || '')}</div>
+      </details>`
+    ).join('');
+    card.querySelector('.msg-body').innerHTML = `${renderMarkdown(d.synthesis || 'Review completed.')}${lensesHtml}`;
+    toast(`Mesh Deep Review complete in ${d.wall_seconds}s (${d.aggregate_tok_s} tok/s).`);
+  } catch (e) {
+    if (e && e.name === 'AbortError') {
+      card.querySelector('.msg-body').insertAdjacentHTML('beforeend', `<div class="meta" style="margin-top:6px;color:var(--amber);">Stopped by user.</div>`);
+    } else {
+      card.querySelector('.msg-body').innerHTML = `<span style="color:var(--red)">${escapeHtml(String(e))}</span>`;
+    }
+  } finally {
+    activeRequestController = null;
+    setStreamingState(false);
+  }
+  log.scrollTop = log.scrollHeight;
 }
 
 function dismissAgentSuggest() {
@@ -124,10 +199,44 @@ function renderMarkdown(md) {
         <pre id="${cid}" class="code-box">${escapeHtml(code)}</pre>
       </div>`;
     }
-    return escapeHtml(p)
+    const formatInline = (line) => escapeHtml(line)
+      // Hide noisy local file:/// URIs as clean filename pills; keep http(s) clickable
+      .replace(/\[([^\]]+)\]\((file:\/\/\/[^)]+)\)/g, '<code title="$2">$1</code>')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:underline;">$1</a>')
       .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
-      .replace(/\n/g, '<br/>');
+      .replace(/\*([^*]+)\*/g, '<i>$1</i>')
+      .replace(/`([^`]+)`/g, '<code>$1</code>');
+
+    const lines = p.split('\n');
+    const out = [];
+    let inList = false;
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (/^---+$/.test(trimmed)) {
+        if (inList) { out.push('</ul>'); inList = false; }
+        out.push('<hr style="border:none;border-top:1px solid var(--border);margin:8px 0;"/>');
+      } else if (trimmed.startsWith('### ')) {
+        if (inList) { out.push('</ul>'); inList = false; }
+        out.push(`<div style="font-weight:700;font-size:13.5px;margin:10px 0 4px;">${formatInline(trimmed.slice(4))}</div>`);
+      } else if (trimmed.startsWith('## ')) {
+        if (inList) { out.push('</ul>'); inList = false; }
+        out.push(`<div style="font-weight:700;font-size:14.5px;margin:12px 0 5px;">${formatInline(trimmed.slice(3))}</div>`);
+      } else if (trimmed.startsWith('# ')) {
+        if (inList) { out.push('</ul>'); inList = false; }
+        out.push(`<div style="font-weight:700;font-size:15.5px;margin:12px 0 6px;">${formatInline(trimmed.slice(2))}</div>`);
+      } else if (/^[-*]\s+/.test(trimmed)) {
+        if (!inList) { out.push('<ul style="margin:4px 0 6px 18px;padding:0;">'); inList = true; }
+        out.push(`<li style="margin:2px 0;">${formatInline(trimmed.replace(/^[-*]\s+/, ''))}</li>`);
+      } else if (/^\d+\.\s+/.test(trimmed)) {
+        if (!inList) { out.push('<ul style="margin:4px 0 6px 18px;padding:0;list-style:decimal;">'); inList = true; }
+        out.push(`<li style="margin:2px 0;">${formatInline(trimmed.replace(/^\d+\.\s+/, ''))}</li>`);
+      } else {
+        if (inList) { out.push('</ul>'); inList = false; }
+        out.push(trimmed ? `<div style="margin:3px 0;">${formatInline(rawLine)}</div>` : '<div style="height:6px;"></div>');
+      }
+    }
+    if (inList) out.push('</ul>');
+    return out.join('');
   }).join('');
 }
 
@@ -947,8 +1056,10 @@ async function sendMessage() {
     const distilled = resp.headers.get('X-Locail-Distilled');
     const autoloaded = resp.headers.get('X-Locail-AutoLoaded');
     const autoTask = resp.headers.get('X-Locail-Task');
+    const autoIntent = resp.headers.get('X-Locail-Intent');
     const autoModel = resp.headers.get('X-Locail-AutoModel');
     metaEl.textContent = `Node: ${routedNode}`
+      + (autoIntent ? ` · Intent: ${autoIntent}` : '')
       + (autoTask ? ` · Task: ${autoTask}` : '')
       + (autoModel ? ` · Model: ${autoModel}` : '')
       + (autoloaded ? ` · Auto-Loaded: ${autoloaded}` : '')

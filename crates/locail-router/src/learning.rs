@@ -159,6 +159,7 @@ impl LearningStore {
     }
 
     pub fn list_skills(&self) -> Vec<SavedSkill> {
+        let _ = self.ensure_builtin_playbooks();
         let Ok(entries) = std::fs::read_dir(&self.skills_dir) else {
             return Vec::new();
         };
@@ -175,6 +176,83 @@ impl LearningStore {
         }
         skills.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         skills
+    }
+
+    /// Seeds 4 built-in structured playbooks (`SKILL.md`) if missing.
+    /// Each defines exact exploration order, required `file:line` evidence, and output sections.
+    pub fn ensure_builtin_playbooks(&self) -> Result<()> {
+        self.ensure_dirs()?;
+        let builtins = [
+            (
+                "repo-onboarding",
+                "Repo Onboarding Playbook",
+                "Structured read-only exploration for understanding an unfamiliar codebase.",
+                vec!["explain".into(), "onboard".into(), "understand".into(), "walkthrough".into()],
+                "Exploration Order:\n1. Read README.md and package manifests (Cargo.toml / package.json / pyproject.toml).\n2. Inspect main entrypoints and router/API definitions.\n3. Trace one end-to-end data flow.\n\nRules:\n- READ-ONLY: Do not edit or create files.\n- Cite evidence as `path/to/file:line` for every architectural claim.\n\nOutput Sections:\n1. Purpose & High-Level Architecture\n2. Key Modules & Entrypoints (`file:line`)\n3. Main Execution Flow\n4. Notable Gotchas or Tech Debt",
+            ),
+            (
+                "code-review",
+                "Code Review & Audit Playbook",
+                "Rubric-driven read-only audit for correctness, security, and maintainability.",
+                vec!["review".into(), "audit".into(), "critique".into(), "security".into()],
+                "Exploration Order:\n1. List modified or core source files.\n2. Inspect error handling, concurrency, auth/path boundaries, and resource cleanup.\n3. Check existing tests and untested edge cases.\n\nRules:\n- READ-ONLY: Do not edit files unless the user explicitly asks to apply fixes.\n- Every finding MUST cite `file:line`, severity (High/Medium/Low), and a concrete fix.\n\nOutput Sections:\n1. Summary Verdict\n2. High/Medium Findings (`file:line`)\n3. Test Gaps & Edge Cases\n4. Prioritized Next Actions",
+            ),
+            (
+                "bug-triage",
+                "Bug Triage & Minimal Fix Playbook",
+                "Disciplined reproduce -> root-cause -> minimal-fix -> verify loop.",
+                vec!["bug".into(), "fix".into(), "error".into(), "crash".into(), "broken".into()],
+                "Exploration Order:\n1. Reproduce or locate the exact failing code path (`file:line`).\n2. Identify the root cause before editing.\n3. Apply the smallest surgical edit (`edit_file` preferred over full rewrites).\n4. Run the test suite or verification command before finishing.\n\nOutput Sections:\n1. Root Cause (`file:line`)\n2. Minimal Fix Applied\n3. Verification Output",
+            ),
+            (
+                "architecture-tradeoffs",
+                "Architecture & Tradeoffs Playbook",
+                "Plan-first design analysis with explicit options, tradeoffs, and risks.",
+                vec!["plan".into(), "design".into(), "architecture".into(), "tradeoff".into(), "options".into()],
+                "Exploration Order:\n1. Inspect existing interfaces, state boundaries, and constraints (`file:line`).\n2. Formulate 2-3 concrete design options.\n3. Compare complexity, performance, and maintenance tradeoffs.\n\nRules:\n- PLAN-FIRST: Present the plan and recommendation before writing code.\n- Ground assumptions in observed `file:line` references.\n\nOutput Sections:\n1. Problem & Constraints\n2. Options & Tradeoffs Table\n3. Recommended Plan (Ordered Steps)\n4. Risks & Verification Strategy",
+            ),
+        ];
+
+        for (slug, name, desc, triggers, body) in builtins {
+            let json_path = self.skills_dir.join(format!("{}.json", slug));
+            if json_path.exists() {
+                continue;
+            }
+            let _ = self.save_skill(ProposedSkill {
+                name: name.to_string(),
+                description: desc.to_string(),
+                triggers,
+                body: body.to_string(),
+            });
+            // Ensure canonical slug filename exists if slugify(name) differs
+            let created_slug = slugify(name);
+            if created_slug != slug {
+                let _ = std::fs::rename(
+                    self.skills_dir.join(format!("{}.json", created_slug)),
+                    &json_path,
+                );
+                let _ = std::fs::rename(
+                    self.skills_dir.join(format!("{}.md", created_slug)),
+                    self.skills_dir.join(format!("{}.md", slug)),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn playbook_for_intent(&self, intent: &str) -> Option<String> {
+        let _ = self.ensure_builtin_playbooks();
+        let slug = match intent {
+            "explain_analyze" => "repo-onboarding",
+            "review_audit" => "code-review",
+            "plan_design" => "architecture-tradeoffs",
+            "implement_fix" => "bug-triage",
+            _ => return None,
+        };
+        let p = self.skills_dir.join(format!("{}.json", slug));
+        let raw = std::fs::read_to_string(p).ok()?;
+        let s: SavedSkill = serde_json::from_str(&raw).ok()?;
+        Some(format!("### Active Playbook: {}\n{}\n\n{}", s.name, s.description, s.body))
     }
 
     pub fn delete_skill(&self, slug: &str) -> Result<()> {
@@ -501,6 +579,19 @@ fn overlap_score(a: &HashSet<String>, b: &HashSet<String>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeds_builtin_playbooks_and_maps_workflow_intents() {
+        let tmp = std::env::temp_dir().join(format!("locail-playbooks-{}", uuid::Uuid::new_v4()));
+        let store = LearningStore::new(&tmp);
+        store.ensure_builtin_playbooks().unwrap();
+        assert!(store.playbook_for_intent("explain_analyze").unwrap().contains("READ-ONLY"));
+        assert!(store.playbook_for_intent("review_audit").unwrap().contains("file:line"));
+        assert!(store.playbook_for_intent("plan_design").unwrap().contains("PLAN-FIRST"));
+        assert!(store.playbook_for_intent("implement_fix").unwrap().contains("Root Cause"));
+        assert!(store.playbook_for_intent("ambiguous").is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn saves_skills_examples_and_retrieves_distilled_context() {

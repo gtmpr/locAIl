@@ -323,6 +323,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/mesh/workers", get(get_mesh_workers))
         .route("/api/mesh/dispatch", post(post_mesh_dispatch))
         .route("/api/mesh/auto-route", get(get_mesh_auto_route))
+        .route("/api/mesh/intent", get(get_mesh_intent))
+        .route("/api/mesh/deep-review", post(post_mesh_deep_review))
         .route("/api/hf/search", get(get_hf_search))
         .route("/api/hf/download", post(post_hf_download))
         .route("/api/hf/download-repo", post(post_hf_download_repo))
@@ -1957,11 +1959,423 @@ async fn get_mesh_auto_route(
     Query(q): Query<AutoRouteQuery>,
 ) -> Json<Value> {
     let task = classify_task_kind(&q.prompt, q.has_image);
+    let intent = classify_workflow_intent(&q.prompt);
     let decision = select_best_worker_for_task(&state, &q.prompt, q.has_image).await;
     Json(json!({
         "task": task.as_str(),
+        "intent": intent.as_str(),
+        "read_only": intent.is_read_only(),
         "decision": decision
     }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowIntent {
+    ExplainAnalyze,
+    ReviewAudit,
+    PlanDesign,
+    ImplementFix,
+    Ambiguous,
+}
+
+impl WorkflowIntent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WorkflowIntent::ExplainAnalyze => "explain_analyze",
+            WorkflowIntent::ReviewAudit => "review_audit",
+            WorkflowIntent::PlanDesign => "plan_design",
+            WorkflowIntent::ImplementFix => "implement_fix",
+            WorkflowIntent::Ambiguous => "ambiguous",
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            WorkflowIntent::ExplainAnalyze
+                | WorkflowIntent::ReviewAudit
+                | WorkflowIntent::PlanDesign
+        )
+    }
+
+    pub fn clarifying_options(&self) -> Vec<&'static str> {
+        match self {
+            WorkflowIntent::Ambiguous => vec![
+                "Explain & analyze how this currently works (read-only)",
+                "Review & audit for bugs, edge cases, and security issues (read-only)",
+                "Propose a plan with options & tradeoffs before editing",
+            ],
+            _ => Vec::new(),
+        }
+    }
+}
+
+pub fn classify_workflow_intent(prompt: &str) -> WorkflowIntent {
+    let trimmed = prompt.trim();
+    let p = trimmed.to_ascii_lowercase();
+    let word_count = trimmed.split_whitespace().count();
+
+    let vague_phrases = [
+        "improve this",
+        "make it better",
+        "fix this",
+        "fix it",
+        "check this",
+        "help",
+        "optimize this",
+        "clean this up",
+        "update this",
+    ];
+    if word_count <= 4
+        && (vague_phrases.iter().any(|v| p == *v || p.starts_with(v)) || word_count <= 1)
+    {
+        return WorkflowIntent::Ambiguous;
+    }
+
+    let review_markers = [
+        "review",
+        "audit",
+        "critique",
+        "find bugs",
+        "security check",
+        "inspect all",
+        "deep review",
+        "code smell",
+        "what's wrong",
+        "whats wrong",
+    ];
+    if review_markers.iter().any(|m| p.contains(m)) {
+        return WorkflowIntent::ReviewAudit;
+    }
+
+    let plan_markers = [
+        "plan ",
+        "propose ",
+        "design ",
+        "architect",
+        "tradeoff",
+        "trade-off",
+        "compare options",
+        "roadmap",
+        "how should we",
+        "strategy",
+        "before implementing",
+    ];
+    if plan_markers.iter().any(|m| p.contains(m)) || p.starts_with("plan") || p.starts_with("design") {
+        return WorkflowIntent::PlanDesign;
+    }
+
+    let explain_markers = [
+        "explain",
+        "understand",
+        "how does",
+        "walk me through",
+        "walkthrough",
+        "summarize",
+        "what does",
+        "onboard",
+        "trace ",
+        "list files",
+        "scan the folder",
+    ];
+    if explain_markers.iter().any(|m| p.contains(m)) {
+        return WorkflowIntent::ExplainAnalyze;
+    }
+
+    let implement_markers = [
+        "create ",
+        "build ",
+        "make a ",
+        "scaffold",
+        "generate ",
+        "implement",
+        "refactor",
+        "fix ",
+        "add ",
+        "update ",
+        "edit ",
+        "write a ",
+        "write ",
+        "run tests",
+        "delete ",
+        "rename ",
+    ];
+    if implement_markers.iter().any(|m| p.contains(m)) {
+        return WorkflowIntent::ImplementFix;
+    }
+
+    WorkflowIntent::ExplainAnalyze
+}
+
+async fn get_mesh_intent(Query(q): Query<AutoRouteQuery>) -> Json<Value> {
+    let intent = classify_workflow_intent(&q.prompt);
+    let task = classify_task_kind(&q.prompt, q.has_image);
+    Json(json!({
+        "intent": intent.as_str(),
+        "read_only": intent.is_read_only(),
+        "task": task.as_str(),
+        "clarifying_options": intent.clarifying_options()
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct DeepReviewRequest {
+    workspace: String,
+    #[serde(default)]
+    focus: Option<String>,
+}
+
+fn build_workspace_review_digest(root: &std::path::Path, max_bytes: usize) -> String {
+    let (count, tree) = summarize_workspace_for_prompt(root, 120);
+    let mut out = format!("Workspace: {}\nFiles ({}):\n{}\n\n=== KEY FILE EXCERPTS ===\n", root.display(), count, tree);
+    let mut used = out.len();
+    let skip_dirs = [".git", "node_modules", "target", ".venv", "__pycache__", "dist"];
+    let interesting_exts = ["rs", "py", "ts", "tsx", "js", "jsx", "go", "md", "toml", "json", "html", "css", "yml", "yaml"];
+
+    for entry in walkdir::WalkDir::new(root)
+        .max_depth(4)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !(e.file_type().is_dir() && skip_dirs.contains(&name.as_ref()))
+        })
+        .flatten()
+    {
+        if used >= max_bytes {
+            break;
+        }
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !interesting_exts.contains(&ext.as_str()) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(p) else {
+            continue;
+        };
+        let rel = p.strip_prefix(root).unwrap_or(p).display().to_string();
+        let snippet: String = raw.chars().take(1800).collect();
+        let block = format!("\n--- {} ---\n{}\n", rel, snippet);
+        if used + block.len() > max_bytes {
+            break;
+        }
+        used += block.len();
+        out.push_str(&block);
+    }
+    out
+}
+
+async fn post_mesh_deep_review(
+    State(state): State<AppState>,
+    Json(req): Json<DeepReviewRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let ws_path = PathBuf::from(req.workspace.trim());
+    {
+        let allowed = state.allowed_folders.read().await;
+        if !allowed.iter().any(|a| a == &ws_path) || !ws_path.is_dir() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Workspace must be in Granted Zone 1 Folders before running Mesh Deep Review".into(),
+            ));
+        }
+    }
+
+    let mut workers = discover_reachable_mesh_workers(&state).await;
+    let mut seen_nodes = std::collections::HashSet::new();
+    workers.retain(|w| seen_nodes.insert(w.node.clone()));
+    if workers.is_empty() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No reachable IDLE LLM workers found. Start Unsloth, LM Studio, or a local/peer llama-server first.".into(),
+        ));
+    }
+
+    let digest = build_workspace_review_digest(&ws_path, 22_000);
+    let focus_note = req
+        .focus
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\nUser Focus: {}\n", s))
+        .unwrap_or_default();
+
+    let lens_tasks = vec![
+        (
+            "lens-product",
+            "Product, UX & Docs Drift",
+            format!(
+                "You are Lens 1 (Product / UX & Docs Drift Reviewer). READ-ONLY review.\n{}\nReview the codebase digest below for:\n1. Docs/README claims vs actual implementation drift\n2. Confusing UX, missing affordances, or unclear labels\n3. Top 3 highest-leverage UX/product improvements\nCite file names concisely. Keep output under 350 words.\n\n{}",
+                focus_note, digest
+            ),
+        ),
+        (
+            "lens-arch",
+            "Architecture, Security & Reliability",
+            format!(
+                "You are Lens 2 (Architecture, Security & Reliability Reviewer). READ-ONLY review.\n{}\nReview the codebase digest below for:\n1. Trust boundaries, path/command injection, or unsafe defaults\n2. Concurrency, network timeout, memory/VRAM safety, or failure modes\n3. Top 3 architectural/reliability improvements\nCite file names concisely. Keep output under 350 words.\n\n{}",
+                focus_note, digest
+            ),
+        ),
+        (
+            "lens-code",
+            "Code Correctness, Edge Cases & Tests",
+            format!(
+                "You are Lens 3 (Code Correctness & Test Coverage Reviewer). READ-ONLY review.\n{}\nReview the codebase digest below for:\n1. Logic bugs, subtle edge cases, or error-handling gaps\n2. Missing unit/integration tests\n3. Top 3 concrete code fixes\nCite file names concisely. Keep output under 350 words.\n\n{}",
+                focus_note, digest
+            ),
+        ),
+    ];
+
+    let t_start = std::time::Instant::now();
+    let tasks_arc = Arc::new(lens_tasks);
+    let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut handles = Vec::new();
+
+    for worker in workers.clone() {
+        let http = state.http.clone();
+        let tasks_ref = Arc::clone(&tasks_arc);
+        let idx_ref = Arc::clone(&next_idx);
+        handles.push(tokio::spawn(async move {
+            let mut out = Vec::new();
+            let mut tokens: u64 = 0;
+            let mut secs: f64 = 0.0;
+            loop {
+                let i = idx_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if i >= tasks_ref.len() {
+                    break;
+                }
+                let (id, title, prompt) = &tasks_ref[i];
+                let url = format!("{}/v1/chat/completions", worker.endpoint);
+                let payload = json!({
+                    "model": worker.model,
+                    "messages": [{ "role": "user", "content": prompt }],
+                    "max_tokens": 900,
+                    "temperature": 0.1,
+                    "stream": false
+                });
+                let t0 = std::time::Instant::now();
+                let res = http.post(&url).json(&payload).send().await;
+                let dt = t0.elapsed().as_secs_f64();
+                let (content, comp_toks, err) = match res {
+                    Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+                        Ok(b) => (
+                            b.pointer("/choices/0/message/content")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            b.pointer("/usage/completion_tokens")
+                                .and_then(|v| v.as_u64())
+                                .or_else(|| b.pointer("/timings/predicted_n").and_then(|v| v.as_u64()))
+                                .unwrap_or(0),
+                            None,
+                        ),
+                        Err(e) => (String::new(), 0, Some(e.to_string())),
+                    },
+                    Ok(r) => (String::new(), 0, Some(format!("HTTP {}", r.status()))),
+                    Err(e) => (String::new(), 0, Some(e.to_string())),
+                };
+                tokens += comp_toks;
+                secs += dt;
+                out.push(json!({
+                    "id": id,
+                    "title": title,
+                    "node": worker.node,
+                    "worker_label": worker.label,
+                    "model": worker.model,
+                    "wall_seconds": (dt * 100.0).round() / 100.0,
+                    "completion_tokens": comp_toks,
+                    "content": content,
+                    "error": err
+                }));
+            }
+            let avg_tps = if secs > 0.0 { tokens as f64 / secs } else { 0.0 };
+            (
+                json!({
+                    "node": worker.node,
+                    "label": worker.label,
+                    "tasks_completed": out.len(),
+                    "completion_tokens": tokens,
+                    "avg_tok_s": (avg_tps * 100.0).round() / 100.0
+                }),
+                out,
+            )
+        }));
+    }
+
+    let mut worker_summaries = Vec::new();
+    let mut lenses = Vec::new();
+    let mut total_tokens: u64 = 0;
+    for h in handles {
+        if let Ok((ws_sum, list)) = h.await {
+            total_tokens += ws_sum.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            worker_summaries.push(ws_sum);
+            lenses.extend(list);
+        }
+    }
+
+    let lead = &workers[0];
+    let merged_inputs: String = lenses
+        .iter()
+        .map(|l| {
+            format!(
+                "### {} ({})\n{}\n",
+                l.get("title").and_then(|v| v.as_str()).unwrap_or("Lens"),
+                l.get("node").and_then(|v| v.as_str()).unwrap_or(""),
+                l.get("content").and_then(|v| v.as_str()).unwrap_or("")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let synth_prompt = format!(
+        "Synthesize these 3 independent code review lenses into ONE concise, deduplicated, prioritized action plan:\n1. Executive Summary (2-3 bullets)\n2. Top Priority Fixes (High -> Medium -> Low)\n3. Quick Wins\n\n{}",
+        merged_inputs
+    );
+    let synth_url = format!("{}/v1/chat/completions", lead.endpoint);
+    let synth_payload = json!({
+        "model": lead.model,
+        "messages": [{ "role": "user", "content": synth_prompt }],
+        "max_tokens": 900,
+        "temperature": 0.1,
+        "stream": false
+    });
+    let synthesis = match state.http.post(&synth_url).json(&synth_payload).send().await {
+        Ok(r) if r.status().is_success() => {
+            if let Ok(b) = r.json::<Value>().await {
+                total_tokens += b
+                    .pointer("/usage/completion_tokens")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| b.pointer("/timings/predicted_n").and_then(|v| v.as_u64()))
+                    .unwrap_or(0);
+                b.pointer("/choices/0/message/content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    };
+
+    let wall_seconds = t_start.elapsed().as_secs_f64();
+    let aggregate_tok_s = if wall_seconds > 0.0 {
+        total_tokens as f64 / wall_seconds
+    } else {
+        0.0
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "wall_seconds": (wall_seconds * 100.0).round() / 100.0,
+        "total_completion_tokens": total_tokens,
+        "aggregate_tok_s": (aggregate_tok_s * 100.0).round() / 100.0,
+        "workers_used": worker_summaries,
+        "lenses": lenses,
+        "synthesis": synthesis
+    })))
 }
 
 async fn post_mesh_dispatch(
@@ -3038,6 +3452,9 @@ async fn openai_chat_completions(
     }
 
     let user_prompt = extract_last_user_prompt(&payload);
+    let workflow_intent = classify_workflow_intent(&user_prompt);
+    let intent_header = workflow_intent.as_str().to_string();
+    let active_playbook = state.learning.playbook_for_intent(workflow_intent.as_str());
     let is_auto_task = requested_model.eq_ignore_ascii_case("auto")
         || requested_model.eq_ignore_ascii_case("auto-task");
 
@@ -3060,6 +3477,9 @@ async fn openai_chat_completions(
                         ws, listing.0, listing.1
                     ));
                 }
+                if let Some(ref pb) = active_playbook {
+                    system_blocks.push(pb.clone());
+                }
                 if let Some((sys_ctx, sk_n, ex_n)) = distilled_meta {
                     distilled_header = format!("{} skills, {} examples", sk_n, ex_n);
                     system_blocks.push(sys_ctx);
@@ -3073,8 +3493,8 @@ async fn openai_chat_completions(
             }
             let url = format!("{}/v1/chat/completions", decision.endpoint.trim_end_matches('/'));
             info!(
-                "Auto-routed task='{}' -> {} ({}) on '{}' ({})",
-                decision.task, decision.model, decision.label, decision.node, url
+                "Auto-routed task='{}' intent='{}' -> {} ({}) on '{}' ({})",
+                decision.task, intent_header, decision.model, decision.label, decision.node, url
             );
             if let Ok(upstream) = state.http.post(&url).json(&payload).send().await {
                 if !upstream.status().is_server_error() {
@@ -3091,6 +3511,7 @@ async fn openai_chat_completions(
                         .header("content-type", content_type)
                         .header("X-Locail-Node", format!("{} ({})", decision.node, decision.label))
                         .header("X-Locail-Task", auto_task_header)
+                        .header("X-Locail-Intent", intent_header.clone())
                         .header("X-Locail-AutoModel", auto_model_header);
                     if !distilled_header.is_empty() {
                         builder = builder.header("X-Locail-Distilled", distilled_header);
@@ -3115,6 +3536,9 @@ async fn openai_chat_completions(
                 "You are running inside locAIl Studio with read-only awareness of the user's granted Zone 1 folder:\nPath: {}\n\nFiles ({}):\n{}\n\nYou can answer questions about this folder layout directly. If the user asks you to open/read many files, edit files, or run commands/tests, tell them to switch the top toggle to **Autonomous Agent** mode so locAIl can execute tools inside a Zone 3 sandbox.",
                 ws, listing.0, listing.1
             ));
+        }
+        if let Some(ref pb) = active_playbook {
+            system_blocks.push(pb.clone());
         }
         if let Some((sys_ctx, sk_n, ex_n)) = distilled_meta {
             distilled_header = format!("{} skills, {} examples", sk_n, ex_n);
@@ -3422,6 +3846,20 @@ fn verify_mesh_token(config: &MeshConfig, headers: &HeaderMap) -> Result<(), (St
 #[cfg(test)]
 mod e2e_tests {
     use super::*;
+
+    #[test]
+    fn classifies_workflow_intents_cleanly() {
+        assert_eq!(classify_workflow_intent("Explain how the router works"), WorkflowIntent::ExplainAnalyze);
+        assert!(classify_workflow_intent("Explain how the router works").is_read_only());
+        assert_eq!(classify_workflow_intent("Review all files for security bugs"), WorkflowIntent::ReviewAudit);
+        assert!(classify_workflow_intent("Review all files for security bugs").is_read_only());
+        assert_eq!(classify_workflow_intent("Plan the architecture tradeoffs for caching"), WorkflowIntent::PlanDesign);
+        assert!(classify_workflow_intent("Plan the architecture tradeoffs for caching").is_read_only());
+        assert_eq!(classify_workflow_intent("Implement a stop button in app.js"), WorkflowIntent::ImplementFix);
+        assert!(!classify_workflow_intent("Implement a stop button in app.js").is_read_only());
+        assert_eq!(classify_workflow_intent("improve this"), WorkflowIntent::Ambiguous);
+        assert_eq!(classify_workflow_intent("improve this").clarifying_options().len(), 3);
+    }
 
     #[test]
     fn classifies_task_and_prefers_loaded_matching_model() {

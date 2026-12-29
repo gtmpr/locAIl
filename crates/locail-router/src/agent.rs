@@ -352,7 +352,12 @@ pub async fn run_autonomous_agent_with_events(
     // Snapshot existing images so we only harvest NEWLY created plots/screenshots
     let pre_existing_images = collect_image_paths(&exec_root);
 
-    let mode_desc = if is_direct {
+    let workflow_intent = crate::classify_workflow_intent(&req.goal);
+    let read_only_intent = workflow_intent.is_read_only();
+
+    let mode_desc = if read_only_intent {
+        "READ-ONLY MODE: The user is asking for explanation, review, or planning. NEVER edit or create files (`write_file` and `edit_file` are disabled for this run). Inspect files with `list_files`/`read_file` and report structured findings with `file:line` citations."
+    } else if is_direct {
         "You are operating DIRECTLY on the user's granted Zone 1 project (a checkpoint is saved before each edit for one-click undo)."
     } else {
         "You are running inside an isolated Zone 3 sandbox clone of the user's project."
@@ -385,6 +390,11 @@ Prefer `edit_file` for surgical edits. Always verify edits with `run_command` wh
     if !enabled_mcp.is_empty() {
         system_prompt.push_str("\n\nConfigured MCP servers available via `mcp_call`:\n");
         system_prompt.push_str(&enabled_mcp.join("\n"));
+    }
+
+    if let Some(pb) = learning.playbook_for_intent(workflow_intent.as_str()) {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&pb);
     }
 
     if let Some((distilled, _, _)) = learning.build_distilled_system_prompt(&req.goal) {
@@ -500,15 +510,19 @@ Prefer `edit_file` for surgical edits. Always verify edits with `run_command` wh
             }
         }
 
-        let tool_output = execute_sandbox_tool(
-            &exec_root,
-            &tool,
-            &args,
-            &mut modified_paths,
-            http,
-            mcp_registry,
-        )
-        .await;
+        let tool_output = if read_only_intent && (tool == "write_file" || tool == "edit_file") {
+            "Blocked (READ-ONLY workflow intent): Do not edit files for explain/review/plan requests. Use read_file/list_files and call `finish` with your findings.".to_string()
+        } else {
+            execute_sandbox_tool(
+                &exec_root,
+                &tool,
+                &args,
+                &mut modified_paths,
+                http,
+                mcp_registry,
+            )
+            .await
+        };
         if tool == "run_command" && tool_output.starts_with("exit_code=") && !tool_output.starts_with("exit_code=0") {
             any_cmd_failed = true;
         }
