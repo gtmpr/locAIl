@@ -2123,6 +2123,8 @@ struct DeepReviewRequest {
     workspace: String,
     #[serde(default)]
     focus: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 fn build_workspace_review_digest(root: &std::path::Path, max_bytes: usize) -> String {
@@ -2182,13 +2184,36 @@ async fn post_mesh_deep_review(
         }
     }
 
+    let local_node = state.registry.local.read().await.clone();
+    let requested_cli = req.model.as_deref().and_then(|m| {
+        local_node
+            .detected_agents
+            .iter()
+            .find(|a| a.id == m && a.runnable_via_chat)
+            .cloned()
+    });
+
     let mut workers = discover_reachable_mesh_workers(&state).await;
     let mut seen_nodes = std::collections::HashSet::new();
     workers.retain(|w| seen_nodes.insert(w.node.clone()));
-    if workers.is_empty() {
+
+    let cli_fallback = requested_cli.or_else(|| {
+        if workers.is_empty() {
+            local_node
+                .detected_agents
+                .iter()
+                .find(|a| a.runnable_via_chat && (a.id == "agy" || a.id == "claude"))
+                .or_else(|| local_node.detected_agents.iter().find(|a| a.runnable_via_chat))
+                .cloned()
+        } else {
+            None
+        }
+    });
+
+    if workers.is_empty() && cli_fallback.is_none() {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "No reachable IDLE LLM workers found. Start Unsloth, LM Studio, or a local/peer llama-server first.".into(),
+            "No reachable IDLE LLM workers or runnable CLI adapters found. Start Unsloth, LM Studio, or llama-server first.".into(),
         ));
     }
 
@@ -2229,6 +2254,98 @@ async fn post_mesh_deep_review(
     ];
 
     let t_start = std::time::Instant::now();
+
+    // If user explicitly picked a CLI (e.g. `agy`, `claude`) or no local HTTP GPU server is running,
+    // run the 3 lenses concurrently via the CLI adapter + synthesizer pass.
+    if let Some(cli) = cli_fallback {
+        let ws_str = ws_path.display().to_string();
+        let mut cli_handles = Vec::new();
+        for (id, title, prompt) in lens_tasks {
+            let cli_id = cli.id.clone();
+            let cli_bin = cli.binary_or_path.clone();
+            let ws_c = ws_str.clone();
+            let node_name = local_node.name.clone();
+            cli_handles.push(tokio::spawn(async move {
+                let t0 = std::time::Instant::now();
+                let res = run_cli_adapter(&cli_id, &cli_bin, &prompt, Some(&ws_c)).await;
+                let dt = t0.elapsed().as_secs_f64();
+                let (content, err) = match res {
+                    Ok(out) => {
+                        let txt = out
+                            .output
+                            .get("result")
+                            .or_else(|| out.output.get("response"))
+                            .or_else(|| out.output.get("raw"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        (txt, if out.ok { None } else { Some(out.stderr) })
+                    }
+                    Err(e) => (String::new(), Some(e.to_string())),
+                };
+                json!({
+                    "id": id,
+                    "title": title,
+                    "node": format!("{} ({})", node_name, cli_id),
+                    "worker_label": cli_id,
+                    "model": cli_id,
+                    "wall_seconds": (dt * 100.0).round() / 100.0,
+                    "completion_tokens": 0,
+                    "content": content,
+                    "error": err
+                })
+            }));
+        }
+
+        let mut lenses = Vec::new();
+        for h in cli_handles {
+            if let Ok(item) = h.await {
+                lenses.push(item);
+            }
+        }
+        let merged_inputs: String = lenses
+            .iter()
+            .map(|l| {
+                format!(
+                    "### {}\n{}\n",
+                    l.get("title").and_then(|v| v.as_str()).unwrap_or("Lens"),
+                    l.get("content").and_then(|v| v.as_str()).unwrap_or("")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let synth_prompt = format!(
+            "Synthesize these 3 independent code review lenses into ONE concise, deduplicated, prioritized action plan:\n1. Executive Summary (2-3 bullets)\n2. Top Priority Fixes (High -> Medium -> Low)\n3. Quick Wins\n\n{}",
+            merged_inputs
+        );
+        let synthesis = match run_cli_adapter(&cli.id, &cli.binary_or_path, &synth_prompt, Some(&ws_str)).await {
+            Ok(out) => out
+                .output
+                .get("result")
+                .or_else(|| out.output.get("response"))
+                .or_else(|| out.output.get("raw"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            Err(e) => format!("Synthesizer failed: {}", e),
+        };
+        let wall_seconds = t_start.elapsed().as_secs_f64();
+        return Ok(Json(json!({
+            "ok": true,
+            "wall_seconds": (wall_seconds * 100.0).round() / 100.0,
+            "total_completion_tokens": 0,
+            "aggregate_tok_s": 0.0,
+            "workers_used": [{
+                "node": format!("{} ({})", local_node.name, cli.id),
+                "label": cli.label,
+                "tasks_completed": lenses.len(),
+                "completion_tokens": 0,
+                "avg_tok_s": 0.0
+            }],
+            "lenses": lenses,
+            "synthesis": synthesis
+        })));
+    }
     let tasks_arc = Arc::new(lens_tasks);
     let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut handles = Vec::new();

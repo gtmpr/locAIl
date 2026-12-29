@@ -262,11 +262,12 @@ async function runMeshDeepReview() {
   activeRequestController = new AbortController();
   setStreamingState(true);
   try {
+    const selectedModel = document.getElementById('chatModel')?.value || null;
     const r = await fetch('/api/mesh/deep-review', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: activeRequestController.signal,
-      body: JSON.stringify({ workspace: ws, focus: focus || null })
+      body: JSON.stringify({ workspace: ws, focus: focus || null, model: selectedModel })
     });
     if (!r.ok) {
       card.querySelector('.msg-body').innerHTML = `<span style="color:var(--red)">${escapeHtml(await r.text())}</span>`;
