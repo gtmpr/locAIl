@@ -9,6 +9,191 @@ let chatMode = 'chat';
 let pendingApplyCodeId = null;
 let activeRequestController = null;
 let agentSuggestDismissed = false;
+let currentSessionId = null;
+
+const SESSIONS_KEY = 'locail_studio_sessions_v1';
+const GEN_SETTINGS_KEY = 'locail_studio_gen_v1';
+
+function loadGenSettings() {
+  try {
+    const s = JSON.parse(localStorage.getItem(GEN_SETTINGS_KEY) || '{}');
+    if (document.getElementById('genTemp') && s.temperature != null) document.getElementById('genTemp').value = s.temperature;
+    if (document.getElementById('genMaxTokens') && s.max_tokens != null) document.getElementById('genMaxTokens').value = s.max_tokens;
+    if (document.getElementById('genSystemPrompt') && s.system_prompt != null) document.getElementById('genSystemPrompt').value = s.system_prompt;
+  } catch {}
+}
+
+function getGenSettings() {
+  const temperature = parseFloat(document.getElementById('genTemp')?.value || '0.2');
+  const max_tokens = parseInt(document.getElementById('genMaxTokens')?.value || '4096', 10);
+  const system_prompt = (document.getElementById('genSystemPrompt')?.value || '').trim();
+  return {
+    temperature: Number.isFinite(temperature) ? temperature : 0.2,
+    max_tokens: Number.isFinite(max_tokens) ? max_tokens : 4096,
+    system_prompt
+  };
+}
+
+function saveGenSettings() {
+  try { localStorage.setItem(GEN_SETTINGS_KEY, JSON.stringify(getGenSettings())); } catch {}
+}
+
+function toggleGenSettings() {
+  const bar = document.getElementById('genSettingsBar');
+  if (!bar) return;
+  bar.style.display = bar.style.display === 'none' ? 'flex' : 'none';
+}
+
+function loadAllSessions() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(SESSIONS_KEY) || '[]');
+    return Array.isArray(arr) ? arr : [];
+  } catch { return []; }
+}
+
+function writeAllSessions(arr) {
+  try { localStorage.setItem(SESSIONS_KEY, JSON.stringify(arr.slice(0, 30))); } catch {}
+}
+
+function saveCurrentSession() {
+  if (!chatHistory.length) return;
+  if (!currentSessionId) currentSessionId = 'chat-' + Date.now().toString(36);
+  const firstUser = chatHistory.find(m => m.role === 'user');
+  const title = (firstUser?.content || 'New Chat').replace(/\s+/g, ' ').trim().slice(0, 42);
+  const sessions = loadAllSessions().filter(s => s.id !== currentSessionId);
+  sessions.unshift({
+    id: currentSessionId,
+    title,
+    updatedAt: Date.now(),
+    model: document.getElementById('chatModel')?.value || 'auto',
+    messages: chatHistory
+  });
+  writeAllSessions(sessions);
+  renderSessionPicker();
+}
+
+function renderSessionPicker() {
+  const sel = document.getElementById('chatSessionSelect');
+  if (!sel) return;
+  const sessions = loadAllSessions();
+  if (!sessions.length) {
+    sel.innerHTML = `<option value="">Current Chat</option>`;
+    return;
+  }
+  sel.innerHTML = sessions.map(s =>
+    `<option value="${escapeHtml(s.id)}" ${s.id === currentSessionId ? 'selected' : ''}>${escapeHtml(s.title)}</option>`
+  ).join('');
+}
+
+function copyTextB64(b64) {
+  try {
+    const txt = decodeURIComponent(escape(atob(b64)));
+    navigator.clipboard.writeText(txt);
+    toast('Copied message to clipboard');
+  } catch { toast('Copy failed', 'err'); }
+}
+
+function editAndRerun(msgIndex) {
+  const msg = chatHistory[msgIndex];
+  if (!msg || msg.role !== 'user') return;
+  const input = document.getElementById('chatInput');
+  input.value = msg.content;
+  chatHistory = chatHistory.slice(0, msgIndex);
+  renderChatHistoryFromState();
+  saveCurrentSession();
+  input.focus();
+  toast('Loaded prompt for editing — tweak and press Send.');
+}
+
+async function regenerateAt(assistantIndex) {
+  let userIdx = assistantIndex - 1;
+  while (userIdx >= 0 && chatHistory[userIdx].role !== 'user') userIdx--;
+  if (userIdx < 0) return;
+  const promptText = chatHistory[userIdx].content;
+  chatHistory = chatHistory.slice(0, userIdx);
+  renderChatHistoryFromState();
+  document.getElementById('chatInput').value = promptText;
+  await sendMessage();
+}
+
+function renderChatHistoryFromState() {
+  const log = document.getElementById('chatLog');
+  if (!log) return;
+  if (!chatHistory.length) {
+    log.innerHTML = `<div class="empty-state"><div class="empty-badge">Zero-Clutter · Multi-GPU · Local-First</div><div class="empty-title">What are we building today?</div><div class="empty-sub">Type a message or try slash commands: <code>/review</code>, <code>/plan</code>, <code>/compact</code>, <code>/clear</code>.</div></div>`;
+    return;
+  }
+  const model = document.getElementById('chatModel')?.value || 'auto';
+  log.innerHTML = chatHistory.map((m, idx) => {
+    const b64 = btoa(unescape(encodeURIComponent(m.content || '')));
+    if (m.role === 'user') {
+      return `<div class="msg user">
+        <div class="msg-head"><span>You</span><button class="btn-sm btn-ghost" onclick="editAndRerun(${idx})">Edit &amp; Re-run</button></div>
+        ${escapeHtml(m.content)}
+      </div>`;
+    }
+    const prevUser = idx > 0 ? chatHistory[idx - 1]?.content || '' : '';
+    const pB64 = btoa(unescape(encodeURIComponent(prevUser)));
+    return `<div class="msg assistant">
+      <div class="msg-head"><span>Assistant</span><span>Saved</span></div>
+      <div class="msg-body">${renderMarkdown(m.content || '')}</div>
+      <div style="margin-top:8px;display:flex;justify-content:flex-end;gap:6px;">
+        <button class="btn-sm btn-ghost" onclick="copyTextB64('${b64}')">Copy</button>
+        <button class="btn-sm btn-ghost" onclick="regenerateAt(${idx})">Retry</button>
+        <button class="btn-sm btn-ghost" title="Save this Q&amp;A so your local GPUs reuse it as an example and can fine-tune (LoRA) on it later" onclick="saveGoldenFromChat('${escapeHtml(model)}','${pB64}','${b64}')">★ Teach Local AI</button>
+      </div>
+    </div>`;
+  }).join('');
+  log.scrollTop = log.scrollHeight;
+}
+
+function switchChatSession(id) {
+  const s = loadAllSessions().find(x => x.id === id);
+  if (!s) return;
+  currentSessionId = s.id;
+  chatHistory = Array.isArray(s.messages) ? s.messages.slice() : [];
+  renderChatHistoryFromState();
+  renderSessionPicker();
+}
+
+function newChatSession() {
+  currentSessionId = 'chat-' + Date.now().toString(36);
+  chatHistory = [];
+  renderChatHistoryFromState();
+  renderSessionPicker();
+}
+
+function deleteCurrentSession() {
+  if (!currentSessionId) return clearChat();
+  const remaining = loadAllSessions().filter(s => s.id !== currentSessionId);
+  writeAllSessions(remaining);
+  if (remaining.length) {
+    switchChatSession(remaining[0].id);
+  } else {
+    currentSessionId = null;
+    chatHistory = [];
+    renderChatHistoryFromState();
+    renderSessionPicker();
+  }
+  toast('Deleted chat session.');
+}
+
+function compactChatHistory() {
+  if (chatHistory.length <= 4) {
+    toast('Chat is already short — nothing to compact.', 'ok');
+    return;
+  }
+  const older = chatHistory.slice(0, -2);
+  const recent = chatHistory.slice(-2);
+  const summaryLines = older.map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${(m.content || '').replace(/\s+/g, ' ').slice(0, 140)}`);
+  chatHistory = [
+    { role: 'user', content: `[Compacted earlier conversation (${older.length} messages)]\n` + summaryLines.join('\n') },
+    ...recent
+  ];
+  saveCurrentSession();
+  renderChatHistoryFromState();
+  toast(`Compacted ${older.length} earlier messages.`);
+}
 
 function setStreamingState(running) {
   const sendBtn = document.getElementById('sendBtn');
@@ -872,8 +1057,40 @@ async function sendMessage() {
     return;
   }
   const input = document.getElementById('chatInput');
-  const raw = input.value.trim();
+  let raw = input.value.trim();
   if (!raw) return;
+
+  // Handle slash commands cleanly in composer
+  if (raw.startsWith('/')) {
+    const [cmd, ...restParts] = raw.split(/\s+/);
+    const arg = restParts.join(' ').trim();
+    const c = cmd.toLowerCase();
+    if (c === '/clear') {
+      input.value = '';
+      clearChat();
+      toast('Cleared chat.');
+      return;
+    }
+    if (c === '/compact') {
+      input.value = '';
+      compactChatHistory();
+      return;
+    }
+    if (c === '/review') {
+      input.value = arg;
+      await runMeshDeepReview();
+      input.value = '';
+      return;
+    }
+    if (c === '/plan') {
+      raw = arg ? `Propose a plan with options and tradeoffs before editing: ${arg}` : 'Propose a plan with options and tradeoffs for this workspace.';
+    } else if (c === '/help') {
+      input.value = '';
+      toast('Slash commands: /review [focus], /plan <goal>, /compact, /clear', 'ok');
+      return;
+    }
+  }
+
   input.value = '';
   const sb = document.getElementById('agentSuggestBanner');
   if (sb) sb.style.display = 'none';
@@ -1029,9 +1246,11 @@ async function sendMessage() {
 
   const log = document.getElementById('chatLog');
   if (chatHistory.length === 0) log.innerHTML = '';
+  const userIdx = chatHistory.length;
   chatHistory.push({ role: 'user', content: fullContent });
+  saveCurrentSession();
 
-  log.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="msg-head"><span>You</span><span>${model}</span></div>${escapeHtml(raw)}</div>`);
+  log.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="msg-head"><span>You · ${escapeHtml(model)}</span><button class="btn-sm btn-ghost" onclick="editAndRerun(${userIdx})">Edit &amp; Re-run</button></div>${escapeHtml(raw)}</div>`);
   const assistantEl = document.createElement('div');
   assistantEl.className = 'msg assistant';
   assistantEl.innerHTML = `<div class="msg-head"><span>${model}</span><span class="route-meta">Routing...</span></div><div class="msg-body">...</div>`;
@@ -1042,6 +1261,10 @@ async function sendMessage() {
   const metaEl = assistantEl.querySelector('.route-meta');
   const useStream = !isDetectedCliModel(model);
   const t0 = performance.now();
+  const gen = getGenSettings();
+  const outboundMessages = gen.system_prompt
+    ? [{ role: 'system', content: gen.system_prompt }, ...chatHistory]
+    : chatHistory;
 
   activeRequestController = new AbortController();
   setStreamingState(true);
@@ -1050,7 +1273,14 @@ async function sendMessage() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: activeRequestController.signal,
-      body: JSON.stringify({ model, messages: chatHistory, stream: useStream, workspace: activeWorkspace })
+      body: JSON.stringify({
+        model,
+        messages: outboundMessages,
+        stream: useStream,
+        workspace: activeWorkspace,
+        temperature: gen.temperature,
+        max_tokens: gen.max_tokens
+      })
     });
     const routedNode = resp.headers.get('X-Locail-Node') || model;
     const distilled = resp.headers.get('X-Locail-Distilled');
@@ -1168,11 +1398,15 @@ async function sendMessage() {
     }
 
     if (finalAssistantText) {
+      saveCurrentSession();
+      const assistantIdx = chatHistory.length - 1;
       recordSessionTurn(model, 'chat', activeWorkspace, raw, finalAssistantText);
       const pB64 = btoa(unescape(encodeURIComponent(raw)));
       const rB64 = btoa(unescape(encodeURIComponent(finalAssistantText)));
       assistantEl.insertAdjacentHTML('beforeend',
-        `<div style="margin-top:8px;display:flex;justify-content:flex-end;">
+        `<div style="margin-top:8px;display:flex;justify-content:flex-end;gap:6px;">
+          <button class="btn-sm btn-ghost" onclick="copyTextB64('${rB64}')">Copy</button>
+          <button class="btn-sm btn-ghost" onclick="regenerateAt(${assistantIdx})">Retry</button>
           <button class="btn-sm btn-ghost" title="Save this Q&amp;A so your local GPUs reuse it as an example and can fine-tune (LoRA) on it later" onclick="saveGoldenFromChat('${model}','${pB64}','${rB64}')">★ Teach Local AI</button>
         </div>`
       );
@@ -1192,7 +1426,7 @@ async function sendMessage() {
 
 function clearChat() {
   chatHistory = [];
-  document.getElementById('chatLog').innerHTML = '';
+  renderChatHistoryFromState();
 }
 
 function populateHfTargetNodes(peers) {
@@ -1756,5 +1990,14 @@ async function runParallelDispatch() {
   }
 }
 
+loadGenSettings();
+(() => {
+  const saved = loadAllSessions();
+  if (saved.length) {
+    switchChatSession(saved[0].id);
+  } else {
+    renderSessionPicker();
+  }
+})();
 refresh();
 setInterval(refresh, 3000);

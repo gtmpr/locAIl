@@ -59,10 +59,11 @@ Most local AI tools either run on **one machine** (LM Studio, Unsloth Studio, Ol
 
 ---
 
-## Status: What's Done (v0.17.0 — locAIl Studio)
+## Status: What's Done (v0.18.0 — locAIl Studio)
 
 | Component | Status | Details |
 | :--- | :---: | :--- |
+| **Chat Ergonomics: Persistent Sessions, Retry/Edit/Copy, Settings & Slash Commands (v0.18.0)** | Done | Persists chat sessions across reloads (`localStorage`) with a session switcher; adds **Copy**, **Retry / Regenerate**, and **Edit & Re-run** buttons on messages; adds a collapsible **Settings** bar (Temperature, Max Tokens, Custom System Prompt); adds `/review`, `/plan`, `/compact`, `/clear`, and `/help` slash commands in the composer. |
 | **Workflow-Intent Layer, Built-in Playbooks, Mesh Deep Review & Clean Markdown (v0.17.0)** | Done | Added `WorkflowIntent` classifier (`explain_analyze`, `review_audit`, `plan_design`, `implement_fix`, `ambiguous`) + `GET /api/mesh/intent` enforcing read-only mode on explain/review/plan runs; auto-seeded 4 structured `SKILL.md` playbooks (`repo-onboarding`, `code-review`, `bug-triage`, `architecture-tradeoffs`); added opt-in **Mesh Deep Review** (`POST /api/mesh/deep-review`) fanning 3 parallel lenses + synthesizer across idle GPUs; upgraded Studio `renderMarkdown` to render headings, lists, links, and hide raw `file:///` URIs as clean filename pills. |
 | **Tier 1 `Auto (Best for Task)` Router & UX Controls (v0.16.0)** | Done | Added lightweight task classifier (`vision`, `embed`, `coding`, `reasoning`, `fast_chat`) + `GET /api/mesh/auto-route` + `model: "auto"` in `/v1/chat/completions`, preferring already-loaded matching models across `IDLE` nodes (zero reload penalty) and reporting `X-Locail-Task` / `X-Locail-AutoModel` in Chat. Also includes the live **Stop** button (`AbortController`) and **Switch to Agent** suggestion banner. |
 | **Cross-OS Memory Reserve Guard (v0.15.1)** | Done | Added configurable `telemetry.os_reserve_gb` (default `8.0 GB`) enforced on **macOS, Windows, and Linux** — caps reported CPU/unified RAM budgets and blocks `llama-server` / pool launches that would dip below OS headroom (with split-GGUF shard summing and optional `force: true` override). |
