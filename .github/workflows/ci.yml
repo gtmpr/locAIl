@@ -19,7 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             artifact_name: locail-macos-arm64.dmg
           - os: windows-latest
             artifact_name: locail-windows-x86_64.exe
