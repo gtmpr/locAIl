@@ -140,11 +140,14 @@ pub async fn run_ephemeral(
         req.command.clone()
     };
 
-    let mut sandbox = EphemeralSandbox::create(
-        zones,
-        req.workspace.as_deref(),
-        req.delete_after_use,
-    )?;
+    let zones_clone = zones.clone();
+    let ws_clone = req.workspace.clone();
+    let del_after = req.delete_after_use;
+    let mut sandbox = tokio::task::spawn_blocking(move || {
+        EphemeralSandbox::create(&zones_clone, ws_clone.as_deref(), del_after)
+    })
+    .await
+    .context("sandbox creation task panicked")??;
     let run_id = sandbox.run_id.clone();
     let start = Instant::now();
 
@@ -153,6 +156,7 @@ pub async fn run_ephemeral(
         cmd.args(&resolved_cmd[1..]);
     }
     cmd.current_dir(&sandbox.root);
+    cmd.kill_on_drop(true);
     // Keep any temp files, caches, or uv venvs strictly inside this ephemeral sandbox
     let tmp_dir = sandbox.root.join(".locail-tmp");
     let _ = std::fs::create_dir_all(&tmp_dir);
@@ -277,8 +281,13 @@ pub async fn run_ephemeral_test(
 pub fn gc_audit(zones: &StorageZones) -> Result<GcAuditReport> {
     zones.ensure_dirs()?;
     let (sandboxes_bytes, sandboxes_count) = dir_stats(&zones.sandboxes_dir);
-    let (traces_bytes, traces_count) = dir_stats(&zones.traces_dir);
-    let (models_bytes, models_count) = dir_stats(&zones.models_dir);
+    let (mut traces_bytes, mut traces_count) = dir_stats(&zones.traces_dir);
+    for aux in ["checkpoints", "artifacts"] {
+        let (b, c) = dir_stats(&zones.cache_root.join(aux));
+        traces_bytes += b;
+        traces_count += c;
+    }
+    let (models_bytes, models_count) = models_dir_stats(&zones.models_dir);
 
     Ok(GcAuditReport {
         sandboxes_bytes,
@@ -290,6 +299,22 @@ pub fn gc_audit(zones: &StorageZones) -> Result<GcAuditReport> {
         total_reclaimable_bytes: sandboxes_bytes + traces_bytes + models_bytes,
         zone1_protected: true,
     })
+}
+
+fn models_dir_stats(dir: &Path) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut count = 0usize;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            count += 1;
+            bytes += path_size(&entry.path());
+        }
+    }
+    (bytes, count)
 }
 
 /// Sweeps stale Zone 3 sandboxes/traces and optionally enforces LRU cap on Zone 4 model weights.
@@ -322,64 +347,78 @@ pub fn gc_sweep(
         }
     }
 
-    // 2. Prune Zone 3 traces older than TTL (or all if ttl == 0)
+    // 2. Prune Zone 3 traces, checkpoints, and harvested artifacts older than TTL (or all if ttl == 0)
     let ttl = Duration::from_secs(trace_ttl_hours * 3600);
     let now = SystemTime::now();
-    if let Ok(entries) = std::fs::read_dir(&zones.traces_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let expired = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|mtime| now.duration_since(mtime).ok())
-                .map(|age| age >= ttl)
-                .unwrap_or(true);
+    for dir in [
+        zones.traces_dir.clone(),
+        zones.cache_root.join("checkpoints"),
+        zones.cache_root.join("artifacts"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let expired = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .map(|age| age >= ttl)
+                    .unwrap_or(true);
 
-            if expired {
-                let sz = path_size(&path);
-                let res = if path.is_dir() {
-                    std::fs::remove_dir_all(&path)
-                } else {
-                    std::fs::remove_file(&path)
-                };
-                if res.is_ok() {
-                    removed_traces += 1;
-                    freed_bytes += sz;
+                if expired {
+                    let sz = path_size(&path);
+                    let res = if path.is_dir() {
+                        std::fs::remove_dir_all(&path)
+                    } else {
+                        std::fs::remove_file(&path)
+                    };
+                    if res.is_ok() {
+                        removed_traces += 1;
+                        freed_bytes += sz;
+                    }
                 }
             }
         }
     }
 
-    // 3. Enforce LRU cap on Zone 4 model cache (or wipe if sweep_models && cap == 0)
+    // 3. Enforce LRU cap on Zone 4 model cache (including multi-file HF repo directories)
     if sweep_models {
         let cap_bytes = (max_model_cache_gb.max(0.0) * 1_073_741_824.0) as u64;
-        let mut model_files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut model_entries: Vec<(PathBuf, u64, SystemTime, bool)> = Vec::new();
         let mut total_model_bytes = 0u64;
 
         if let Ok(entries) = std::fs::read_dir(&zones.models_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_file() {
-                    let meta = match entry.metadata() {
-                        Ok(m) => m,
-                        Err(_) => continue,
-                    };
-                    let sz = meta.len();
-                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                    total_model_bytes += sz;
-                    model_files.push((path, sz, mtime));
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
                 }
+                let meta = match entry.metadata() {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                let is_dir = meta.is_dir();
+                let sz = if is_dir { path_size(&path) } else { meta.len() };
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total_model_bytes += sz;
+                model_entries.push((path, sz, mtime, is_dir));
             }
         }
 
         // Oldest accessed/modified first (LRU)
-        model_files.sort_by_key(|(_, _, mtime)| *mtime);
-        for (path, sz, _) in model_files {
+        model_entries.sort_by_key(|(_, _, mtime, _)| *mtime);
+        for (path, sz, _, is_dir) in model_entries {
             if total_model_bytes <= cap_bytes {
                 break;
             }
-            if std::fs::remove_file(&path).is_ok() {
+            let removed = if is_dir {
+                std::fs::remove_dir_all(&path).is_ok()
+            } else {
+                std::fs::remove_file(&path).is_ok()
+            };
+            if removed {
                 total_model_bytes = total_model_bytes.saturating_sub(sz);
                 freed_bytes += sz;
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
@@ -564,6 +603,33 @@ mod tests {
         assert!(fail_res.cleaned_up);
         assert!(fail_res.saved_trace_path.as_ref().unwrap().exists());
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn gc_sweeps_expired_checkpoints_and_multifile_model_repos() {
+        let tmp = std::env::temp_dir().join(format!("locail-gc-ext-{}", uuid::Uuid::new_v4()));
+        let zones = StorageZones {
+            cache_root: tmp.clone(),
+            sandboxes_dir: tmp.join("runs"),
+            traces_dir: tmp.join("traces"),
+            models_dir: tmp.join("models"),
+        };
+        zones.ensure_dirs().unwrap();
+        let cp = tmp.join("checkpoints/cp-old");
+        std::fs::create_dir_all(&cp).unwrap();
+        std::fs::write(cp.join("f-0.bak"), b"old").unwrap();
+        let repo = zones.models_dir.join("mlx-community--Qwen3-4bit");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("model.safetensors"), vec![0u8; 4096]).unwrap();
+
+        let audit = gc_audit(&zones).unwrap();
+        assert_eq!(audit.models_count, 1);
+        assert!(audit.traces_count >= 1);
+
+        let swept = gc_sweep(&zones, 0, true, 0.0).unwrap();
+        assert!(swept.removed_traces >= 1);
+        assert_eq!(swept.evicted_models, vec!["mlx-community--Qwen3-4bit"]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

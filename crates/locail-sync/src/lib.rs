@@ -220,6 +220,48 @@ pub fn load_meshignore(root: &Path) -> GlobSet {
     builder.build().unwrap_or_else(|_| GlobSet::empty())
 }
 
+/// Fast zero-hash workspace file listing (respecting `.locailignore`) for UI tree & `@file` autocomplete.
+pub fn list_workspace_files(root: &Path, max_files: usize) -> Vec<(String, u64)> {
+    let ignore = load_meshignore(root);
+    let skip_dirs = [
+        ".git",
+        "target",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "dist",
+    ];
+    let mut files = Vec::new();
+
+    for entry in WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !(e.file_type().is_dir() && skip_dirs.contains(&name.as_ref()))
+        })
+        .flatten()
+    {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if ignore.is_match(&rel_str) {
+            continue;
+        }
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        files.push((rel_str, size_bytes));
+    }
+
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.truncate(max_files);
+    files
+}
+
 /// Builds a BLAKE3 manifest for a Zone 1 workspace folder (respecting .locailignore).
 pub fn build_folder_manifest(root: &Path) -> Result<SyncManifest> {
     let ignore = load_meshignore(root);
@@ -358,6 +400,29 @@ pub async fn pull_blob_from_peer(
     dest_path: &Path,
     mesh_token: &str,
 ) -> Result<u64> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(std::time::Duration::from_secs(4))
+        .build()?;
+    pull_blob_from_peer_with_client(
+        &client,
+        peer_endpoint,
+        blob_path_kind,
+        expected_blake3,
+        dest_path,
+        mesh_token,
+    )
+    .await
+}
+
+pub async fn pull_blob_from_peer_with_client(
+    client: &reqwest::Client,
+    peer_endpoint: &str,
+    blob_path_kind: &str,
+    expected_blake3: &str,
+    dest_path: &Path,
+    mesh_token: &str,
+) -> Result<u64> {
     if let Some(parent) = dest_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -369,7 +434,6 @@ pub async fn pull_blob_from_peer(
         expected_blake3
     );
 
-    let client = reqwest::Client::builder().no_proxy().build()?;
     let resp = client
         .get(&url)
         .header("X-Locail-Token", mesh_token)
@@ -431,7 +495,10 @@ pub async fn sync_folder_from_peers(
     tokio::fs::create_dir_all(dest_dir).await?;
 
     // Fetch manifest from the first reachable peer
-    let client = reqwest::Client::builder().no_proxy().build()?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(std::time::Duration::from_secs(4))
+        .build()?;
     let mut remote_manifest: Option<SyncManifest> = None;
     for peer in peers {
         let url = format!(
@@ -469,7 +536,15 @@ pub async fn sync_folder_from_peers(
 
         let peer = &peers[idx % peers.len()];
         let kind = format!("folder/{}", folder_name);
-        let written = pull_blob_from_peer(peer, &kind, &entry.blake3, &target_path, mesh_token).await?;
+        let written = pull_blob_from_peer_with_client(
+            &client,
+            peer,
+            &kind,
+            &entry.blake3,
+            &target_path,
+            mesh_token,
+        )
+        .await?;
         files_pulled += 1;
         bytes_transferred += written;
         if !peers_used.contains(peer) {

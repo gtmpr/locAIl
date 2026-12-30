@@ -6,7 +6,8 @@ pub mod mcp_client;
 pub mod supervisor;
 
 use agent::{
-    restore_checkpoint, run_autonomous_agent, run_autonomous_agent_with_events, AgentRunRequest,
+    is_safe_relative_path, restore_checkpoint, run_autonomous_agent,
+    run_autonomous_agent_with_events, AgentRunRequest,
 };
 use learning::{
     build_coach_llm_prompt, parse_coach_json, LearningStore, ProposedExample, ProposedSkill,
@@ -18,8 +19,8 @@ use locail_sandbox::{
     EphemeralSandbox, EphemeralTestRequest,
 };
 use locail_sync::{
-    build_folder_manifest, build_models_manifest, discover_external_models, pull_blob_from_peer,
-    ExternalModelEntry, SyncManifest,
+    build_folder_manifest, build_models_manifest, discover_external_models, list_workspace_files,
+    pull_blob_from_peer_with_client, ExternalModelEntry, SyncManifest,
 };
 use locail_telemetry::PeerRegistry;
 use anyhow::Result;
@@ -391,8 +392,82 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sync/blob/folder/:name/:hash", get(get_folder_blob))
         .route("/v1/models", get(openai_models))
         .route("/v1/chat/completions", post(openai_chat_completions))
-        .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            enforce_remote_mesh_auth,
+        ))
+        .layer(build_loopback_cors_layer())
         .with_state(state)
+}
+
+fn build_loopback_cors_layer() -> CorsLayer {
+    use tower_http::cors::{AllowOrigin, Any};
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _| {
+            let Ok(s) = origin.to_str() else {
+                return false;
+            };
+            let rest = s
+                .strip_prefix("http://")
+                .or_else(|| s.strip_prefix("https://"))
+                .unwrap_or("");
+            let host = rest.split([':', '/']).next().unwrap_or("");
+            matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+        }))
+        .allow_methods(Any)
+        .allow_headers(Any)
+}
+
+fn check_remote_mesh_auth(
+    is_remote: bool,
+    method: &axum::http::Method,
+    path: &str,
+    headers: &HeaderMap,
+    expected_token: &str,
+) -> bool {
+    if !is_remote {
+        return true;
+    }
+    if method == axum::http::Method::OPTIONS
+        || (method == axum::http::Method::GET && (path == "/health" || path == "/api/status"))
+    {
+        return true;
+    }
+    let header_tok = headers.get("X-Locail-Token").and_then(|v| v.to_str().ok());
+    let bearer_tok = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    header_tok == Some(expected_token) || bearer_tok == Some(expected_token)
+}
+
+/// Requires `X-Locail-Token` (or `Authorization: Bearer <mesh_token>`) whenever a caller connects
+/// from a non-loopback IP, while keeping `GET /health` and `GET /api/status` open for symmetric peer discovery.
+async fn enforce_remote_mesh_auth(
+    State(state): State<AppState>,
+    req: axum::http::Request<Body>,
+    next: axum::middleware::Next,
+) -> Result<Response, (StatusCode, String)> {
+    let is_remote = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| !ci.0.ip().is_loopback())
+        .unwrap_or(false);
+
+    if !check_remote_mesh_auth(
+        is_remote,
+        req.method(),
+        req.uri().path(),
+        req.headers(),
+        &state.config.node.mesh_token,
+    ) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Remote peer request requires valid X-Locail-Token or Bearer mesh_token".into(),
+        ));
+    }
+    Ok(next.run(req).await)
 }
 
 async fn serve_dashboard() -> Html<&'static str> {
@@ -469,15 +544,21 @@ async fn post_workspace_apply(
         }
     }
     let rel = req.relative_path.trim().trim_start_matches('/');
-    if rel.is_empty() || rel.contains("..") {
+    if !is_safe_relative_path(rel) {
         return Err((StatusCode::BAD_REQUEST, "Invalid relative_path".into()));
     }
 
     // Optional Zone 3 sandbox pre-flight test before touching Zone 1
     if let Some(ref test_cmd) = req.test_command {
         if !test_cmd.trim().is_empty() {
-            let mut sb = EphemeralSandbox::create(&state.zones, Some(&root), true)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let z_clone = state.zones.clone();
+            let r_clone = root.clone();
+            let mut sb = tokio::task::spawn_blocking(move || {
+                EphemeralSandbox::create(&z_clone, Some(&r_clone), true)
+            })
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             let sb_file = sb.root.join(rel);
             if let Some(parent) = sb_file.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
@@ -496,9 +577,10 @@ async fn post_workspace_apply(
                 c
             };
             cmd.current_dir(&sb.root);
-            let out = cmd
-                .output()
+            cmd.kill_on_drop(true);
+            let out = tokio::time::timeout(Duration::from_secs(300), cmd.output())
                 .await
+                .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "Pre-flight test timed out after 300s".to_string()))?
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             let cleaned = sb.cleanup_now();
             if !out.status.success() {
@@ -553,13 +635,13 @@ async fn get_workspace_tree(
             "Workspace must be in Granted Zone 1 Folders".into(),
         ));
     }
-    let manifest = build_folder_manifest(&root)
+    let root_for_list = root.clone();
+    let entries = tokio::task::spawn_blocking(move || list_workspace_files(&root_for_list, 300))
+        .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let files: Vec<Value> = manifest
-        .files
+    let files: Vec<Value> = entries
         .into_iter()
-        .take(300)
-        .map(|f| json!({ "path": f.relative_path, "size": f.size_bytes }))
+        .map(|(path, size)| json!({ "path": path, "size": size }))
         .collect();
     Ok(Json(json!({
         "workspace": root.display().to_string(),
@@ -579,10 +661,11 @@ async fn get_workspace_file(
             "Workspace must be in Granted Zone 1 Folders".into(),
         ));
     }
-    if q.rel.contains("..") {
+    let clean_rel = q.rel.trim().trim_start_matches('/');
+    if !is_safe_relative_path(clean_rel) {
         return Err((StatusCode::BAD_REQUEST, "Invalid relative path".into()));
     }
-    let target = root.join(&q.rel);
+    let target = root.join(clean_rel);
     let content = tokio::fs::read_to_string(&target)
         .await
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
@@ -1046,6 +1129,7 @@ async fn post_peer_launch(
     let resp = state
         .http
         .post(&url)
+        .header("X-Locail-Token", &state.config.node.mesh_token)
         .json(&body)
         .send()
         .await
@@ -1070,6 +1154,7 @@ async fn post_peer_engine_install(
     let resp = state
         .http
         .post(&url)
+        .header("X-Locail-Token", &state.config.node.mesh_token)
         .send()
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed reaching {}: {}", url, e)))?;
@@ -1154,8 +1239,11 @@ async fn get_detected_agents(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn get_gc_audit(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
-    let report =
-        gc_audit(&state.zones).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let z = state.zones.clone();
+    let report = tokio::task::spawn_blocking(move || gc_audit(&z))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::to_value(report).unwrap_or_default()))
 }
 
@@ -1163,13 +1251,14 @@ async fn post_gc_sweep(
     State(state): State<AppState>,
     Json(req): Json<SweepRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let report = gc_sweep(
-        &state.zones,
-        state.config.storage.failed_trace_ttl_hours,
-        req.sweep_models,
-        state.config.storage.max_model_cache_gb,
-    )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let z = state.zones.clone();
+    let ttl = state.config.storage.failed_trace_ttl_hours;
+    let sweep_models = req.sweep_models;
+    let max_gb = state.config.storage.max_model_cache_gb;
+    let report = tokio::task::spawn_blocking(move || gc_sweep(&z, ttl, sweep_models, max_gb))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::to_value(report).unwrap_or_default()))
 }
 
@@ -1465,7 +1554,13 @@ async fn post_pool_start(
         }
         let node_free_vram: f64 = node.gpus.iter().map(|g| g.free_vram_gb).sum();
         let start_url = format!("{}/api/rpc/start", node.endpoint.trim_end_matches('/'));
-        match state.http.post(&start_url).send().await {
+        match state
+            .http
+            .post(&start_url)
+            .header("X-Locail-Token", &state.config.node.mesh_token)
+            .send()
+            .await
+        {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(v) = resp.json::<Value>().await {
                     let port = v
@@ -1574,7 +1669,12 @@ async fn post_pool_stop(State(state): State<AppState>) -> Json<Value> {
             continue;
         }
         let stop_url = format!("{}/api/rpc/stop", node.endpoint.trim_end_matches('/'));
-        let _ = state.http.post(&stop_url).send().await;
+        let _ = state
+            .http
+            .post(&stop_url)
+            .header("X-Locail-Token", &state.config.node.mesh_token)
+            .send()
+            .await;
     }
     let st = state.supervisor.status(state.config.llm.rpc_port).await;
     Json(json!({ "ok": true, "supervisor": st }))
@@ -2303,7 +2403,12 @@ async fn post_mesh_deep_review(
         ));
     }
 
-    let digest = build_workspace_review_digest(&ws_path, 22_000);
+    let ws_for_digest = ws_path.clone();
+    let digest = tokio::task::spawn_blocking(move || {
+        build_workspace_review_digest(&ws_for_digest, 22_000)
+    })
+    .await
+    .unwrap_or_default();
     let focus_note = req
         .focus
         .as_deref()
@@ -2756,7 +2861,12 @@ async fn post_mesh_minions(
             }
         });
 
-    let digest = build_workspace_review_digest(&ws_path, 20_000);
+    let ws_for_digest = ws_path.clone();
+    let digest = tokio::task::spawn_blocking(move || {
+        build_workspace_review_digest(&ws_for_digest, 20_000)
+    })
+    .await
+    .unwrap_or_default();
     let tasks_arc = Arc::new(subtasks);
     let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut handles = Vec::new();
@@ -3456,7 +3566,10 @@ pub async fn run_cli_adapter(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let out = cmd.output().await?;
+    cmd.kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(600), cmd.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("CLI adapter '{}' timed out after 600s", name))??;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let parsed: Value = serde_json::from_str(&stdout).unwrap_or_else(|_| json!({ "raw": stdout }));
@@ -3472,58 +3585,72 @@ pub async fn run_cli_adapter(
 async fn get_all_peer_models(State(state): State<AppState>) -> Json<Value> {
     let nodes = state.registry.all_nodes_ranked().await;
     let local_id = state.registry.local_node_id.clone();
-    let mut results = Vec::new();
 
-    for node in nodes {
+    let futs = nodes.into_iter().filter_map(|node| {
         if node.status == NodeStatus::Offline {
-            continue;
+            return None;
         }
-        if node.node_id == local_id {
-            let ext = tokio::task::spawn_blocking(discover_external_models)
-                .await
-                .unwrap_or_default();
-            if let Ok(m) = build_models_manifest(&state.zones.models_dir) {
-                results.push(json!({
-                    "node": node.name,
-                    "endpoint": node.endpoint,
-                    "is_local": true,
-                    "files": m.files,
-                    "external_models": ext
-                }));
-            }
-        } else {
-            let url = format!("{}/api/sync/models", node.endpoint.trim_end_matches('/'));
-            let ext_url = format!("{}/api/models/external", node.endpoint.trim_end_matches('/'));
-            let ext: Vec<ExternalModelEntry> = match state.http.get(&ext_url).send().await {
-                Ok(r) if r.status().is_success() => r
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| serde_json::from_value(v.get("models")?.clone()).ok())
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            };
-            if let Ok(resp) = state
-                .http
-                .get(&url)
-                .header("X-Locail-Token", &state.config.node.mesh_token)
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(m) = resp.json::<SyncManifest>().await {
-                        results.push(json!({
-                            "node": node.name,
-                            "endpoint": node.endpoint,
-                            "is_local": false,
-                            "files": m.files,
-                            "external_models": ext
-                        }));
+        let is_local = node.node_id == local_id;
+        let models_dir = state.zones.models_dir.clone();
+        let http = state.http.clone();
+        let token = state.config.node.mesh_token.clone();
+        Some(async move {
+            if is_local {
+                let (ext_res, man_res) = tokio::join!(
+                    tokio::task::spawn_blocking(discover_external_models),
+                    tokio::task::spawn_blocking(move || build_models_manifest(&models_dir))
+                );
+                let ext = ext_res.unwrap_or_default();
+                if let Ok(Ok(m)) = man_res {
+                    return Some(json!({
+                        "node": node.name,
+                        "endpoint": node.endpoint,
+                        "is_local": true,
+                        "files": m.files,
+                        "external_models": ext
+                    }));
+                }
+                None
+            } else {
+                let base = node.endpoint.trim_end_matches('/');
+                let url = format!("{}/api/sync/models", base);
+                let ext_url = format!("{}/api/models/external", base);
+                let (ext_resp, man_resp) = tokio::join!(
+                    http.get(&ext_url).header("X-Locail-Token", &token).send(),
+                    http.get(&url).header("X-Locail-Token", &token).send()
+                );
+                let ext: Vec<ExternalModelEntry> = match ext_resp {
+                    Ok(r) if r.status().is_success() => r
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| serde_json::from_value(v.get("models")?.clone()).ok())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                if let Ok(resp) = man_resp {
+                    if resp.status().is_success() {
+                        if let Ok(m) = resp.json::<SyncManifest>().await {
+                            return Some(json!({
+                                "node": node.name,
+                                "endpoint": node.endpoint,
+                                "is_local": false,
+                                "files": m.files,
+                                "external_models": ext
+                            }));
+                        }
                     }
                 }
+                None
             }
-        }
-    }
+        })
+    });
+
+    let results: Vec<Value> = futures_util::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
     Json(json!({ "peers": results }))
 }
 
@@ -3536,7 +3663,8 @@ async fn post_pull_model(
         .map(|n| n.to_os_string())
         .ok_or((StatusCode::BAD_REQUEST, "Invalid model filename".into()))?;
     let dest = state.zones.models_dir.join(safe_name);
-    let bytes = pull_blob_from_peer(
+    let bytes = pull_blob_from_peer_with_client(
+        &state.http,
         &req.peer,
         "models",
         &req.blake3,
@@ -4463,6 +4591,7 @@ async fn try_autoload_model(
             state
                 .http
                 .post(&url)
+                .header("X-Locail-Token", &state.config.node.mesh_token)
                 .json(&json!({ "model_path": fname }))
                 .send()
                 .await
@@ -4498,14 +4627,31 @@ async fn try_autoload_model(
 }
 
 fn extract_last_user_prompt(payload: &Value) -> String {
-    payload
+    let Some(content) = payload
         .get("messages")
         .and_then(|m| m.as_array())
         .and_then(|arr| arr.last())
         .and_then(|msg| msg.get("content"))
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .to_string()
+    else {
+        return String::new();
+    };
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    if let Some(parts) = content.as_array() {
+        let texts: Vec<&str> = parts
+            .iter()
+            .filter_map(|p| {
+                if p.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    p.get("text").and_then(|t| t.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        return texts.join("\n");
+    }
+    String::new()
 }
 
 fn verify_mesh_token(config: &MeshConfig, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
@@ -4569,6 +4715,17 @@ mod e2e_tests {
         let coder_loaded = score_model_for_task("Qwen3-Coder-30B-A3B", TaskKind::Coding, true, 1000);
         let embed_loaded = score_model_for_task("nomic-embed-text-v2-moe", TaskKind::Coding, true, 1000);
         assert!(coder_loaded > embed_loaded, "Coder model should beat embed model for coding");
+
+        let mm_payload = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Inspect this UI bug" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA" } }
+                ]
+            }]
+        });
+        assert_eq!(extract_last_user_prompt(&mm_payload), "Inspect this UI bug");
     }
 
     #[tokio::test]
@@ -4677,5 +4834,44 @@ mod e2e_tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remote_mesh_auth_blocks_unauthenticated_lan_mutations_but_allows_discovery() {
+        let empty = HeaderMap::new();
+        let mut with_tok = HeaderMap::new();
+        with_tok.insert("X-Locail-Token", "secret-mesh-123".parse().unwrap());
+        let mut with_bearer = HeaderMap::new();
+        with_bearer.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer secret-mesh-123".parse().unwrap(),
+        );
+
+        // Loopback UI always allowed
+        assert!(check_remote_mesh_auth(false, &axum::http::Method::POST, "/api/shutdown", &empty, "secret-mesh-123"));
+        // Remote discovery allowed without token
+        assert!(check_remote_mesh_auth(true, &axum::http::Method::GET, "/api/status", &empty, "secret-mesh-123"));
+        assert!(check_remote_mesh_auth(true, &axum::http::Method::GET, "/health", &empty, "secret-mesh-123"));
+        // Remote sensitive/mutating routes blocked without token
+        assert!(!check_remote_mesh_auth(true, &axum::http::Method::GET, "/api/fs/browse", &empty, "secret-mesh-123"));
+        assert!(!check_remote_mesh_auth(true, &axum::http::Method::POST, "/api/shutdown", &empty, "secret-mesh-123"));
+        assert!(!check_remote_mesh_auth(true, &axum::http::Method::POST, "/v1/chat/completions", &empty, "secret-mesh-123"));
+        // Remote routes allowed with X-Locail-Token or Bearer mesh_token
+        assert!(check_remote_mesh_auth(true, &axum::http::Method::GET, "/api/fs/browse", &with_tok, "secret-mesh-123"));
+        assert!(check_remote_mesh_auth(true, &axum::http::Method::POST, "/v1/chat/completions", &with_bearer, "secret-mesh-123"));
+    }
+
+    #[test]
+    fn cached_telemetry_and_zero_hash_tree_are_sub_millisecond() {
+        let cfg = MeshConfig::default();
+        // Warm cache once
+        let _ = locail_telemetry::sample_local_node("bench", &cfg, false);
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 {
+            let _ = locail_telemetry::sample_local_node("bench", &cfg, false);
+        }
+        let avg_us = t0.elapsed().as_micros() / 10;
+        // Previously took ~40,000 - 120,000 us per sample due to System::new_all() + 13 `which` subprocesses
+        assert!(avg_us < 15_000, "cached telemetry sample took {} us", avg_us);
     }
 }

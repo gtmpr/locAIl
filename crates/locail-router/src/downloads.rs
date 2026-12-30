@@ -209,33 +209,40 @@ async fn stream_repo_download(
 
     let mut downloaded_total = 0u64;
     let start = Instant::now();
+    let mut last_update = Instant::now();
     for (rel_path, _) in target_files {
         let url = format!("https://huggingface.co/{}/resolve/main/{}", repo_id, rel_path);
         let file_dest = dest_dir.join(&rel_path);
         if let Some(parent) = file_dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
+        let tmp_dest = PathBuf::from(format!("{}.part", file_dest.display()));
         let resp = http.get(&url).send().await?.error_for_status()?;
-        let mut out = tokio::fs::File::create(&file_dest).await?;
+        let mut out = tokio::fs::File::create(&tmp_dest).await?;
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let bytes = chunk?;
             out.write_all(&bytes).await?;
             downloaded_total += bytes.len() as u64;
-            let secs = start.elapsed().as_secs_f64().max(0.001);
-            let speed = (downloaded_total as f64 / 1_048_576.0) / secs;
-            let pct = if total_bytes > 0 {
-                (downloaded_total as f64 / total_bytes as f64) * 100.0
-            } else {
-                0.0
-            };
-            if let Some(j) = jobs.write().await.get_mut(id) {
-                j.bytes_downloaded = downloaded_total;
-                j.pct = (pct * 10.0).round() / 10.0;
-                j.speed_mb_s = (speed * 10.0).round() / 10.0;
+            if last_update.elapsed().as_millis() >= 250 {
+                let secs = start.elapsed().as_secs_f64().max(0.001);
+                let speed = (downloaded_total as f64 / 1_048_576.0) / secs;
+                let pct = if total_bytes > 0 {
+                    (downloaded_total as f64 / total_bytes as f64) * 100.0
+                } else {
+                    0.0
+                };
+                if let Some(j) = jobs.write().await.get_mut(id) {
+                    j.bytes_downloaded = downloaded_total;
+                    j.pct = (pct * 10.0).round() / 10.0;
+                    j.speed_mb_s = (speed * 10.0).round() / 10.0;
+                }
+                last_update = Instant::now();
             }
         }
         out.flush().await?;
+        drop(out);
+        tokio::fs::rename(&tmp_dest, &file_dest).await?;
     }
 
     if let Some(j) = jobs.write().await.get_mut(id) {
@@ -442,49 +449,68 @@ pub async fn search_hf_hardware_aware(
         }
     }
 
+    let search_futs = search_urls.into_iter().map(|(url, hint_fmt)| {
+        let c = http.clone();
+        async move {
+            let list = match c.get(&url).send().await {
+                Ok(resp) => resp.json::<Vec<Value>>().await.unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            (list, hint_fmt)
+        }
+    });
+
     let mut seen_repos = std::collections::HashSet::new();
     let mut raw_items: Vec<(String, u64, u64, &'static str)> = Vec::new();
-    for (url, hint_fmt) in search_urls {
-        if let Ok(resp) = http.get(&url).send().await {
-            if let Ok(list) = resp.json::<Vec<Value>>().await {
-                for item in list.into_iter().take(5) {
-                    let Some(repo_id) = item.get("id").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    if seen_repos.insert(repo_id.to_string()) {
-                        let downloads = item.get("downloads").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let likes = item.get("likes").and_then(|v| v.as_u64()).unwrap_or(0);
-                        raw_items.push((repo_id.to_string(), downloads, likes, hint_fmt));
-                    }
-                }
+    for (list, hint_fmt) in futures_util::future::join_all(search_futs).await {
+        for item in list.into_iter().take(5) {
+            let Some(repo_id) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if seen_repos.insert(repo_id.to_string()) {
+                let downloads = item.get("downloads").and_then(|v| v.as_u64()).unwrap_or(0);
+                let likes = item.get("likes").and_then(|v| v.as_u64()).unwrap_or(0);
+                raw_items.push((repo_id.to_string(), downloads, likes, hint_fmt));
             }
         }
     }
 
-    let mut candidates = Vec::new();
-    for (repo_id, downloads, likes, hint_fmt) in raw_items.into_iter().take(12) {
-        let tree_url = format!("https://huggingface.co/api/models/{}/tree/main", repo_id);
-        let mut gguf_files = Vec::new();
-        let mut safetensors_bytes = 0u64;
-        if let Ok(resp) = http.get(&tree_url).send().await {
-            if let Ok(files) = resp.json::<Vec<Value>>().await {
-                for f in files {
-                    let path = f.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                    let size_bytes = f.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                    if path.ends_with(".gguf") {
-                        let size_gb = ((size_bytes as f64) / 1_073_741_824.0 * 100.0).round() / 100.0;
-                        gguf_files.push(HfGgufFile {
-                            filename: path.to_string(),
-                            size_bytes,
-                            size_gb,
-                        });
-                    } else if path.ends_with(".safetensors") || path.ends_with(".npz") {
-                        safetensors_bytes += size_bytes;
+    let tree_futs = raw_items
+        .into_iter()
+        .take(12)
+        .map(|(repo_id, downloads, likes, hint_fmt)| {
+            let c = http.clone();
+            async move {
+                let tree_url = format!("https://huggingface.co/api/models/{}/tree/main", repo_id);
+                let mut gguf_files = Vec::new();
+                let mut safetensors_bytes = 0u64;
+                if let Ok(resp) = c.get(&tree_url).send().await {
+                    if let Ok(files) = resp.json::<Vec<Value>>().await {
+                        for f in files {
+                            let path = f.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            let size_bytes = f.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if path.ends_with(".gguf") {
+                                let size_gb =
+                                    ((size_bytes as f64) / 1_073_741_824.0 * 100.0).round() / 100.0;
+                                gguf_files.push(HfGgufFile {
+                                    filename: path.to_string(),
+                                    size_bytes,
+                                    size_gb,
+                                });
+                            } else if path.ends_with(".safetensors") || path.ends_with(".npz") {
+                                safetensors_bytes += size_bytes;
+                            }
+                        }
                     }
                 }
+                (repo_id, downloads, likes, hint_fmt, gguf_files, safetensors_bytes)
             }
-        }
+        });
 
+    let mut candidates = Vec::new();
+    for (repo_id, downloads, likes, hint_fmt, mut gguf_files, safetensors_bytes) in
+        futures_util::future::join_all(tree_futs).await
+    {
         gguf_files.sort_by_key(|f| f.size_bytes);
         gguf_files.truncate(6);
 

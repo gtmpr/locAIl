@@ -255,6 +255,8 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
                 active_cancels: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
                 http: reqwest::Client::builder()
                     .no_proxy()
+                    .connect_timeout(std::time::Duration::from_secs(4))
+                    .pool_idle_timeout(std::time::Duration::from_secs(60))
                     .build()
                     .unwrap_or_default(),
             };
@@ -279,7 +281,11 @@ async fn run_cli(cli: Cli, auto_open_dashboard: bool) -> Result<()> {
                 });
             }
 
-            axum::serve(listener, app).await?;
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await?;
         }
         Commands::Status => {
             let url = format!("http://127.0.0.1:{}/api/peers", config.listen_port());

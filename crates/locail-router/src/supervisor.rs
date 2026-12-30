@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
 use locail_telemetry::PeerRegistry;
 use serde::{Deserialize, Serialize};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -350,11 +351,14 @@ impl LlmSupervisor {
 }
 
 async fn check_local_health(port: u16) -> bool {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_millis(800))
-        .build()
-        .unwrap_or_default();
+    static HEALTH_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let client = HEALTH_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(800))
+            .build()
+            .unwrap_or_default()
+    });
     let url = format!("http://127.0.0.1:{}/health", port);
     match client.get(&url).send().await {
         Ok(r) => r.status().is_success(),
@@ -363,10 +367,45 @@ async fn check_local_health(port: u16) -> bool {
 }
 
 fn read_log_tail(path: &Path, max_lines: usize) -> String {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    const TAIL_WINDOW_BYTES: u64 = 16 * 1024;
+    let Ok(mut file) = std::fs::File::open(path) else {
         return String::new();
     };
-    let lines: Vec<&str> = raw.lines().collect();
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > TAIL_WINDOW_BYTES {
+        let _ = file.seek(SeekFrom::End(-(TAIL_WINDOW_BYTES as i64)));
+    }
+    let mut buf = Vec::with_capacity((len.min(TAIL_WINDOW_BYTES)) as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = raw.lines().collect();
+    // Drop potentially truncated partial first line when seeking mid-file
+    if len > TAIL_WINDOW_BYTES && lines.len() > 1 {
+        lines.remove(0);
+    }
     let start = lines.len().saturating_sub(max_lines);
     lines[start..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_log_tail_reads_only_trailing_window_of_large_logs() {
+        let tmp = std::env::temp_dir().join(format!("locail-tail-{}.log", uuid::Uuid::new_v4()));
+        let mut big = String::new();
+        for i in 0..2000 {
+            big.push_str(&format!("line-{:04}-payload-0123456789abcdef\n", i));
+        }
+        std::fs::write(&tmp, &big).unwrap();
+        let tail = read_log_tail(&tmp, 5);
+        let tail_lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(tail_lines.len(), 5);
+        assert!(tail_lines[4].starts_with("line-1999-"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

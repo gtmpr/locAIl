@@ -95,6 +95,27 @@ pub struct CheckpointFileEntry {
     pub backup_name: Option<String>,
 }
 
+/// Rejects empty paths, `..`, rooted paths (`/foo`, `\foo`), and Windows drive prefixes (`C:\...`).
+pub fn is_safe_relative_path(rel: &str) -> bool {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') || trimmed.contains(':') {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return false;
+    }
+    let mut has_normal = false;
+    for comp in p.components() {
+        match comp {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    has_normal
+}
+
 /// Backs up a file before direct/auto mutation so any agent turn can be undone in one click.
 pub fn backup_file_for_checkpoint(
     zones: &StorageZones,
@@ -102,6 +123,9 @@ pub fn backup_file_for_checkpoint(
     workspace: &Path,
     rel: &str,
 ) -> Result<()> {
+    if !is_safe_relative_path(rel) {
+        anyhow::bail!("unsafe relative path: {}", rel);
+    }
     let cp_dir = zones.cache_root.join("checkpoints").join(checkpoint_id);
     std::fs::create_dir_all(&cp_dir)?;
     let manifest_path = cp_dir.join("manifest.json");
@@ -335,7 +359,15 @@ pub async fn run_autonomous_agent_with_events(
     let mut sandbox_opt = if is_direct {
         None
     } else {
-        Some(EphemeralSandbox::create(zones, Some(&req.workspace), true)?)
+        let z_clone = zones.clone();
+        let ws_clone = req.workspace.clone();
+        Some(
+            tokio::task::spawn_blocking(move || {
+                EphemeralSandbox::create(&z_clone, Some(&ws_clone), true)
+            })
+            .await
+            .context("sandbox creation task panicked")??,
+        )
     };
     let run_id = sandbox_opt
         .as_ref()
@@ -534,8 +566,8 @@ Prefer `grep_search` + line-ranged `read_file` before editing, and `edit_file` f
         // In direct mode, snapshot any target file BEFORE mutating Zone 1
         if is_direct && (tool == "write_file" || tool == "edit_file") {
             if let Some(rel) = args.get("path").and_then(|v| v.as_str()) {
-                let clean = rel.trim_start_matches('/');
-                if !clean.is_empty() && !clean.contains("..") {
+                let clean = rel.trim().trim_start_matches('/');
+                if is_safe_relative_path(clean) {
                     if backup_file_for_checkpoint(zones, &checkpoint_id_candidate, &req.workspace, clean).is_ok() {
                         created_checkpoint = true;
                     }
@@ -726,7 +758,13 @@ async fn run_frontier_cli_agent(
     req: &AgentRunRequest,
     escalated_to: Option<String>,
 ) -> Result<AgentRunResult> {
-    let mut sandbox = EphemeralSandbox::create(zones, Some(&req.workspace), true)?;
+    let z_clone = zones.clone();
+    let ws_clone = req.workspace.clone();
+    let mut sandbox = tokio::task::spawn_blocking(move || {
+        EphemeralSandbox::create(&z_clone, Some(&ws_clone), true)
+    })
+    .await
+    .context("sandbox creation task panicked")??;
     let run_id = sandbox.run_id.clone();
     let pre_existing_images = collect_image_paths(&sandbox.root);
 
@@ -737,11 +775,13 @@ async fn run_frontier_cli_agent(
         req.goal
     );
 
-    let out = Command::new(cli_bin)
-        .args(["-p", &prompt, "--output-format", "json"])
+    let mut cmd = Command::new(cli_bin);
+    cmd.args(["-p", &prompt, "--output-format", "json"])
         .current_dir(&sandbox.root)
-        .output()
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(600), cmd.output())
         .await
+        .with_context(|| format!("frontier CLI '{}' timed out after 600s", cli_bin))?
         .with_context(|| format!("failed spawning frontier CLI '{}'", cli_bin))?;
 
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -755,7 +795,13 @@ async fn run_frontier_cli_agent(
         .unwrap_or("Completed in Zone 3 sandbox.")
         .to_string();
 
-    let proposed_edits = collect_sandbox_modified_edits(&req.workspace, &sandbox.root);
+    let ws_for_diff = req.workspace.clone();
+    let sb_for_diff = sandbox.root.clone();
+    let proposed_edits = tokio::task::spawn_blocking(move || {
+        collect_sandbox_modified_edits(&ws_for_diff, &sb_for_diff)
+    })
+    .await
+    .unwrap_or_default();
     let artifacts = harvest_visual_artifacts(zones, &run_id, &sandbox.root, &pre_existing_images);
     let cleaned_up = sandbox.cleanup_now();
 
@@ -804,6 +850,9 @@ pub fn collect_sandbox_modified_edits(workspace: &Path, sandbox_root: &Path) -> 
             || rel_str.starts_with(".venv/")
             || is_image_ext(p)
         {
+            continue;
+        }
+        if entry.metadata().map(|m| m.len() > 2 * 1024 * 1024).unwrap_or(false) {
             continue;
         }
         let Ok(new_content) = std::fs::read_to_string(p) else {
@@ -858,8 +907,13 @@ async fn execute_sandbox_tool(
             list.join("\n")
         }
         "read_file" => {
-            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            if rel.is_empty() || rel.contains("..") {
+            let rel = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('/');
+            if !is_safe_relative_path(rel) {
                 return "Error: invalid path".into();
             }
             let start_line = args
@@ -926,6 +980,9 @@ async fn execute_sandbox_tool(
                         continue;
                     }
                 }
+                if entry.metadata().map(|m| m.len() > 2 * 1024 * 1024).unwrap_or(false) {
+                    continue;
+                }
                 let Ok(content) = std::fs::read_to_string(p) else {
                     continue;
                 };
@@ -972,6 +1029,9 @@ async fn execute_sandbox_tool(
                 if !p.is_file() {
                     continue;
                 }
+                if entry.metadata().map(|m| m.len() > 2 * 1024 * 1024).unwrap_or(false) {
+                    continue;
+                }
                 let Ok(content) = std::fs::read_to_string(p) else {
                     continue;
                 };
@@ -998,11 +1058,12 @@ async fn execute_sandbox_tool(
                 .get("path")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
+                .trim()
                 .trim_start_matches('/');
             let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
             let replacement = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
-            if rel.is_empty() || rel.contains("..") || target.is_empty() {
-                return "Error: edit_file requires non-empty path and target".into();
+            if !is_safe_relative_path(rel) || target.is_empty() {
+                return "Error: edit_file requires non-empty safe relative path and target".into();
             }
             let dest = root.join(rel);
             let Ok(existing) = tokio::fs::read_to_string(&dest).await else {
@@ -1027,9 +1088,10 @@ async fn execute_sandbox_tool(
                 .get("path")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
+                .trim()
                 .trim_start_matches('/');
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            if rel.is_empty() || rel.contains("..") {
+            if !is_safe_relative_path(rel) {
                 return "Error: invalid path".into();
             }
             let dest = root.join(rel);
@@ -1061,6 +1123,7 @@ async fn execute_sandbox_tool(
                 c
             };
             cmd.current_dir(root);
+            cmd.kill_on_drop(true);
             match tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output()).await {
                 Ok(Ok(out)) => {
                     let code = out.status.code().unwrap_or(-1);
@@ -1467,5 +1530,17 @@ mod tests {
         assert!(!ws.join("new.py").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn safe_relative_path_blocks_traversal_and_drive_prefixes() {
+        assert!(is_safe_relative_path("src/main.rs"));
+        assert!(is_safe_relative_path("./Cargo.toml"));
+        assert!(!is_safe_relative_path(""));
+        assert!(!is_safe_relative_path("../etc/passwd"));
+        assert!(!is_safe_relative_path("src/../../secret"));
+        assert!(!is_safe_relative_path("/etc/passwd"));
+        assert!(!is_safe_relative_path("\\Windows\\System32"));
+        assert!(!is_safe_relative_path("C:\\Windows\\System32\\cmd.exe"));
     }
 }

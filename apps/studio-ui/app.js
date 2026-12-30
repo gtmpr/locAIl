@@ -17,6 +17,27 @@ const GEN_SETTINGS_KEY = 'locail_studio_gen_v1';
 let attachedImages = [];
 let latestWorkspaceFiles = [];
 let activeRunId = null;
+let refreshInFlight = false;
+let lastSlowRefreshAt = 0;
+let cachedSlowState = null;
+let lastBackendsSig = '';
+let renderSeq = 0;
+
+function extractMessageText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter(p => p && p.type === 'text' && typeof p.text === 'string')
+      .map(p => p.text)
+      .join('\n');
+  }
+  return '';
+}
+
+function countMessageImages(content) {
+  if (!Array.isArray(content)) return 0;
+  return content.filter(p => p && (p.type === 'image_url' || p.type === 'input_image')).length;
+}
 
 function toggleToolsMenu() {
   const dd = document.getElementById('toolsDropdown');
@@ -31,7 +52,7 @@ function closeToolsMenu() {
 function updateContextMeter() {
   const el = document.getElementById('ctxMeterLabel');
   if (!el) return;
-  const histChars = chatHistory.reduce((acc, m) => acc + (typeof m.content === 'string' ? m.content.length : 400), 0);
+  const histChars = chatHistory.reduce((acc, m) => acc + extractMessageText(m.content).length + countMessageImages(m.content) * 1200, 0);
   const inputChars = (document.getElementById('chatInput')?.value || '').length;
   const attachChars = attachedContext ? (attachedContext.content || '').length : 0;
   const approxTok = Math.round((histChars + inputChars + attachChars) / 4);
@@ -80,22 +101,49 @@ function loadAllSessions() {
   } catch { return []; }
 }
 
+function sanitizeMessagesForStorage(messages) {
+  return (messages || []).map(m => {
+    const imgCount = countMessageImages(m.content);
+    const plain = extractMessageText(m.content);
+    const safeContent = imgCount > 0
+      ? `${plain}${plain ? '\n' : ''}[Attached ${imgCount} image(s)]`
+      : plain;
+    const copy = { ...m, content: safeContent };
+    if (copy.richHtml && copy.richHtml.length > 36000) {
+      delete copy.richHtml;
+    }
+    return copy;
+  });
+}
+
 function writeAllSessions(arr) {
-  try { localStorage.setItem(SESSIONS_KEY, JSON.stringify(arr.slice(0, 30))); } catch {}
+  const capped = arr.slice(0, 30);
+  try {
+    localStorage.setItem(SESSIONS_KEY, JSON.stringify(capped));
+  } catch {
+    try {
+      const slim = capped.slice(0, 10).map(s => ({
+        ...s,
+        messages: (s.messages || []).map(({ richHtml, ...rest }) => rest)
+      }));
+      localStorage.setItem(SESSIONS_KEY, JSON.stringify(slim));
+    } catch {}
+  }
 }
 
 function saveCurrentSession() {
   if (!chatHistory.length) return;
   if (!currentSessionId) currentSessionId = 'chat-' + Date.now().toString(36);
   const firstUser = chatHistory.find(m => m.role === 'user');
-  const title = (firstUser?.content || 'New Chat').replace(/\s+/g, ' ').trim().slice(0, 42);
+  const firstText = extractMessageText(firstUser?.content) || 'New Chat';
+  const title = firstText.replace(/\s+/g, ' ').trim().slice(0, 42) || 'New Chat';
   const sessions = loadAllSessions().filter(s => s.id !== currentSessionId);
   sessions.unshift({
     id: currentSessionId,
     title,
     updatedAt: Date.now(),
     model: document.getElementById('chatModel')?.value || 'auto',
-    messages: chatHistory
+    messages: sanitizeMessagesForStorage(chatHistory)
   });
   writeAllSessions(sessions);
   renderSessionPicker();
@@ -150,7 +198,7 @@ function editAndRerun(msgIndex) {
   const msg = chatHistory[msgIndex];
   if (!msg || msg.role !== 'user') return;
   const input = document.getElementById('chatInput');
-  input.value = msg.content;
+  input.value = extractMessageText(msg.content);
   chatHistory = chatHistory.slice(0, msgIndex);
   renderChatHistoryFromState();
   saveCurrentSession();
@@ -162,7 +210,7 @@ async function regenerateAt(assistantIndex) {
   let userIdx = assistantIndex - 1;
   while (userIdx >= 0 && chatHistory[userIdx].role !== 'user') userIdx--;
   if (userIdx < 0) return;
-  const promptText = chatHistory[userIdx].content;
+  const promptText = extractMessageText(chatHistory[userIdx].content);
   chatHistory = chatHistory.slice(0, userIdx);
   renderChatHistoryFromState();
   document.getElementById('chatInput').value = promptText;
@@ -178,16 +226,19 @@ function renderChatHistoryFromState() {
   }
   const model = document.getElementById('chatModel')?.value || 'auto';
   log.innerHTML = chatHistory.map((m, idx) => {
-    const b64 = btoa(unescape(encodeURIComponent(m.content || '')));
+    const msgText = extractMessageText(m.content);
+    const imgCount = countMessageImages(m.content);
+    const b64 = btoa(unescape(encodeURIComponent(msgText)));
     if (m.role === 'user') {
+      const imgBadge = imgCount ? `<div class="meta" style="margin-top:4px;color:var(--emerald);">[+${imgCount} attached image(s)]</div>` : '';
       return `<div class="msg user">
         <div class="msg-head"><span>You</span><button class="btn-sm btn-ghost" onclick="editAndRerun(${idx})">Edit &amp; Re-run</button></div>
-        ${escapeHtml(m.content)}
+        ${escapeHtml(msgText)}${imgBadge}
       </div>`;
     }
-    const prevUser = idx > 0 ? chatHistory[idx - 1]?.content || '' : '';
-    const pB64 = btoa(unescape(encodeURIComponent(typeof prevUser === 'string' ? prevUser : '')));
-    const bodyContent = m.richHtml ? m.richHtml : renderMarkdown(m.content || '');
+    const prevUser = idx > 0 ? extractMessageText(chatHistory[idx - 1]?.content) : '';
+    const pB64 = btoa(unescape(encodeURIComponent(prevUser)));
+    const bodyContent = m.richHtml ? m.richHtml : renderMarkdown(msgText, `hist_${idx}`);
     return `<div class="msg assistant">
       <div class="msg-head"><span>${escapeHtml(m.label || 'Assistant')}</span><span>${escapeHtml(m.meta || 'Saved')}</span></div>
       <div class="msg-body">${bodyContent}</div>
@@ -239,7 +290,7 @@ function compactChatHistory() {
   }
   const older = chatHistory.slice(0, -2);
   const recent = chatHistory.slice(-2);
-  const summaryLines = older.map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${(m.content || '').replace(/\s+/g, ' ').slice(0, 140)}`);
+  const summaryLines = older.map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${extractMessageText(m.content).replace(/\s+/g, ' ').slice(0, 140)}`);
   chatHistory = [
     { role: 'user', content: `[Compacted earlier conversation (${older.length} messages)]\n` + summaryLines.join('\n') },
     ...recent
@@ -597,6 +648,7 @@ function switchView(id, btn) {
   document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
   document.getElementById('view-' + id).classList.add('active');
   if (btn) btn.classList.add('active');
+  if (id !== 'chat') refresh(true);
 }
 
 function setChatMode(mode) {
@@ -638,13 +690,15 @@ function escapeHtml(s) {
   return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function renderMarkdown(md) {
+function renderMarkdown(md, idPrefix) {
+  const pfx = idPrefix || ('cb_' + (++renderSeq));
+  let blockIdx = 0;
   const parts = (md || '').split(/```/g);
   return parts.map((p, idx) => {
     if (idx % 2 === 1) {
       const nl = p.indexOf('\n');
       const code = nl >= 0 ? p.slice(nl + 1) : p;
-      const cid = 'cb_' + Math.random().toString(36).slice(2, 9);
+      const cid = `${pfx}_${blockIdx++}`;
       return `<div class="code-block-wrap">
         <div style="position:absolute;top:6px;right:6px;display:flex;gap:5px;">
           <button class="btn-sm" onclick="copyEl('${cid}')">Copy</button>
@@ -852,6 +906,10 @@ function populateDynamicBackends(agentsData) {
     html += `</optgroup>`;
   }
 
+  if (html === lastBackendsSig || document.activeElement === sel) {
+    return;
+  }
+  lastBackendsSig = html;
   sel.innerHTML = html;
   if (Array.from(sel.options).some(o => o.value === prev)) {
     sel.value = prev;
@@ -1049,17 +1107,47 @@ async function tryNativePickerFallback() {
   toast('Granted folder: ' + data.selected);
 }
 
-async function refresh() {
+async function refresh(forceAll = true) {
+  if (!forceAll && document.hidden) return;
+  if (refreshInFlight) return;
+  refreshInFlight = true;
   try {
-    const [peersRes, gcRes, llmRes, foldersRes, tracesRes, modelsRes, dlRes, engRes, learnRes, agentsRes, mcpRes] = await Promise.all([
-      fetch('/api/peers'), fetch('/api/gc'), fetch('/api/llm/status'),
-      fetch('/api/folders'), fetch('/api/traces'), fetch('/api/peers/models'),
-      fetch('/api/hf/downloads'), fetch('/api/engine/status'), fetch('/api/learn/state'), fetch('/api/agents'), fetch('/api/mcp/servers')
-    ]);
-    const [peers, gc, llm, foldersData, tracesData, modelsData, dlData, eng, learnData, agentsData, mcpData] = await Promise.all([
-      peersRes.json(), gcRes.json(), llmRes.json(), foldersRes.json(),
-      tracesRes.json(), modelsRes.json(), dlRes.json(), engRes.json(), learnRes.json(), agentsRes.json(), mcpRes.json()
-    ]);
+    const now = Date.now();
+    const activeNonChatView = !document.getElementById('view-chat')?.classList.contains('active');
+    const needSlow = forceAll || !cachedSlowState || activeNonChatView || (now - lastSlowRefreshAt >= 24000);
+
+    const fastPromises = [
+      fetch('/api/peers').then(r => r.json()),
+      fetch('/api/llm/status').then(r => r.json()),
+      fetch('/api/hf/downloads').then(r => r.json()),
+      fetch('/api/agents').then(r => r.json())
+    ];
+
+    let peers, llm, dlData, agentsData;
+    let gc, foldersData, tracesData, modelsData, eng, learnData, mcpData;
+
+    if (needSlow) {
+      const slowPromises = [
+        fetch('/api/gc').then(r => r.json()),
+        fetch('/api/folders').then(r => r.json()),
+        fetch('/api/traces').then(r => r.json()),
+        fetch('/api/peers/models').then(r => r.json()),
+        fetch('/api/engine/status').then(r => r.json()),
+        fetch('/api/learn/state').then(r => r.json()),
+        fetch('/api/mcp/servers').then(r => r.json())
+      ];
+      const [fastRes, slowRes] = await Promise.all([
+        Promise.all(fastPromises),
+        Promise.all(slowPromises)
+      ]);
+      [peers, llm, dlData, agentsData] = fastRes;
+      [gc, foldersData, tracesData, modelsData, eng, learnData, mcpData] = slowRes;
+      cachedSlowState = { gc, foldersData, tracesData, modelsData, eng, learnData, mcpData };
+      lastSlowRefreshAt = now;
+    } else {
+      [peers, llm, dlData, agentsData] = await Promise.all(fastPromises);
+      ({ gc, foldersData, tracesData, modelsData, eng, learnData, mcpData } = cachedSlowState);
+    }
     latestPeers = peers;
     populateDynamicBackends(agentsData);
     populateHfTargetNodes(peers);
@@ -1251,6 +1339,8 @@ async function refresh() {
     document.getElementById('clusterMeta').textContent = 'Relaunch locAIl.app to reconnect';
     document.getElementById('clusterDot').style.background = '#ef4444';
     document.getElementById('clusterDot').style.boxShadow = '0 0 8px #ef4444';
+  } finally {
+    refreshInFlight = false;
   }
 }
 
@@ -1644,6 +1734,18 @@ async function sendMessage() {
       bodyEl.appendChild(thinkDetails);
       bodyEl.appendChild(answerDiv);
 
+      const streamPrefix = 'stream_' + (++renderSeq);
+      let rafPending = false;
+      const scheduleMarkdownRender = () => {
+        if (rafPending) return;
+        rafPending = true;
+        requestAnimationFrame(() => {
+          rafPending = false;
+          answerDiv.innerHTML = renderMarkdown(full, streamPrefix);
+          log.scrollTop = log.scrollHeight;
+        });
+      };
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -1670,15 +1772,17 @@ async function sendMessage() {
             if (delta) {
               full += delta;
               tokenChunks++;
-              answerDiv.innerHTML = renderMarkdown(full);
+              scheduleMarkdownRender();
             }
             if (rDelta || delta) {
               const elapsed = Math.max(0.1, (performance.now() - t0) / 1000);
               metaEl.textContent = `Node: ${routedNode} · ${(tokenChunks / elapsed).toFixed(1)} tok/s`;
-              log.scrollTop = log.scrollHeight;
             }
           } catch {}
         }
+      }
+      if (full) {
+        answerDiv.innerHTML = renderMarkdown(full, streamPrefix);
       }
       if (!full && thinking) {
         answerDiv.innerHTML = '<span class="meta">(Stopped during reasoning — click Reasoning above to inspect.)</span>';
@@ -2312,5 +2416,8 @@ loadGenSettings();
     renderSessionPicker();
   }
 })();
-refresh();
-setInterval(refresh, 3000);
+refresh(true);
+setInterval(() => refresh(false), 4000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refresh(false);
+});

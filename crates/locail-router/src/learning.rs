@@ -99,6 +99,7 @@ impl LearningStore {
     }
 
     pub fn record_turn(&self, turn: &SessionTurn) -> Result<()> {
+        const MAX_SESSION_BYTES: u64 = 4 * 1024 * 1024;
         self.ensure_dirs()?;
         let mut line = serde_json::to_string(turn)?;
         line.push('\n');
@@ -108,6 +109,23 @@ impl LearningStore {
             .append(true)
             .open(&self.sessions_file)?;
         f.write_all(line.as_bytes())?;
+        drop(f);
+
+        // Rotate/cap sessions.jsonl when it exceeds 4 MiB so stats & coaching remain fast
+        if std::fs::metadata(&self.sessions_file)
+            .map(|m| m.len() > MAX_SESSION_BYTES)
+            .unwrap_or(false)
+        {
+            let recent = self.list_turns(500);
+            let mut compacted = String::new();
+            for t in &recent {
+                if let Ok(s) = serde_json::to_string(t) {
+                    compacted.push_str(&s);
+                    compacted.push('\n');
+                }
+            }
+            let _ = std::fs::write(&self.sessions_file, compacted);
+        }
         Ok(())
     }
 

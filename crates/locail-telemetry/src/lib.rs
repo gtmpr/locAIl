@@ -8,11 +8,15 @@ use anyhow::Result;
 use chrono::Utc;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 use sysinfo::System;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
+
+static MEM_SYS: OnceLock<StdMutex<System>> = OnceLock::new();
+static AGENTS_CACHE: OnceLock<StdMutex<Option<(Instant, Vec<DetectedAgent>)>>> = OnceLock::new();
+static TAILSCALE_SELF_CACHE: OnceLock<StdMutex<Option<(Instant, Option<String>)>>> = OnceLock::new();
 
 /// Live cluster registry shared across router, MCP server, and CLI.
 #[derive(Clone)]
@@ -151,11 +155,15 @@ pub fn sample_local_node_with_pids(
     rpc_worker_running: bool,
     owned_pids: &HashSet<u32>,
 ) -> NodeInfo {
-    let mut sys = System::new_all();
-    sys.refresh_memory();
-
-    let total_ram_gb = bytes_to_gb(sys.total_memory());
-    let free_ram_gb = bytes_to_gb(sys.available_memory());
+    let (total_ram_gb, free_ram_gb) = {
+        let mtx = MEM_SYS.get_or_init(|| StdMutex::new(System::new()));
+        let mut sys = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        sys.refresh_memory();
+        (
+            bytes_to_gb(sys.total_memory()),
+            bytes_to_gb(sys.available_memory()),
+        )
+    };
 
     let gpus = detect_gpus(
         total_ram_gb,
@@ -177,7 +185,7 @@ pub fn sample_local_node_with_pids(
         }
     }
 
-    let detected_agents = detect_installed_agents(config);
+    let detected_agents = detect_installed_agents_cached(config);
     let cli_adapters: Vec<String> = detected_agents
         .iter()
         .filter(|a| a.runnable_via_chat)
@@ -283,13 +291,16 @@ pub fn spawn_background_loops(registry: PeerRegistry, config: MeshConfig) {
         loop {
             let owned = reg_local.owned_pids_snapshot().await;
             let rpc_active = *reg_local.rpc_worker_active.read().await;
-            let mut info = sample_local_node_with_pids(
-                &reg_local.local_node_id,
-                &cfg_local,
-                false,
-                rpc_active,
-                &owned,
-            );
+            let nid = reg_local.local_node_id.clone();
+            let cfg_snap = cfg_local.clone();
+            let Ok(mut info) = tokio::task::spawn_blocking(move || {
+                sample_local_node_with_pids(&nid, &cfg_snap, false, rpc_active, &owned)
+            })
+            .await
+            else {
+                tokio::time::sleep(interval).await;
+                continue;
+            };
             let preferred_formats: Vec<String> = info
                 .gpus
                 .first()
@@ -381,39 +392,49 @@ pub fn spawn_background_loops(registry: PeerRegistry, config: MeshConfig) {
                 .collect();
 
             let local_ep = reg_peers.local.read().await.endpoint.clone();
+            let local_node_id = reg_peers.local_node_id.clone();
             let mut reachable_node_ids = HashSet::new();
             let mut failing_node_ids = HashSet::new();
 
-            for (_key, ep) in endpoints {
+            let poll_futs = endpoints.into_iter().filter_map(|(_key, ep)| {
                 if ep == local_ep {
-                    continue;
+                    return None;
                 }
-                let url = format!("{}/api/status", ep.trim_end_matches('/'));
-                match client.get(&url).send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        if let Ok(mut peer_info) = resp.json::<NodeInfo>().await {
-                            if peer_info.node_id == reg_peers.local_node_id {
-                                continue;
-                            }
-                            let nid = peer_info.node_id.clone();
-                            peer_info.endpoint = ep.clone();
-                            peer_info.llm_endpoint = normalize_peer_llm_endpoint(
-                                &ep,
-                                peer_info.llm_endpoint.as_deref(),
-                            );
-                            for srv in &mut peer_info.discovered_servers {
-                                if let Some(rewritten) =
-                                    normalize_peer_llm_endpoint(&ep, Some(&srv.endpoint))
-                                {
-                                    srv.endpoint = rewritten;
-                                }
-                            }
-                            endpoint_to_node_id.insert(ep.clone(), nid.clone());
-                            reachable_node_ids.insert(nid.clone());
-                            reg_peers.peers.write().await.insert(nid, peer_info);
+                let c = client.clone();
+                Some(async move {
+                    let url = format!("{}/api/status", ep.trim_end_matches('/'));
+                    let res = match c.get(&url).send().await {
+                        Ok(resp) if resp.status().is_success() => resp.json::<NodeInfo>().await.ok(),
+                        _ => None,
+                    };
+                    (ep, res)
+                })
+            });
+
+            for (ep, maybe_info) in futures_util::future::join_all(poll_futs).await {
+                match maybe_info {
+                    Some(mut peer_info) => {
+                        if peer_info.node_id == local_node_id {
+                            continue;
                         }
+                        let nid = peer_info.node_id.clone();
+                        peer_info.endpoint = ep.clone();
+                        peer_info.llm_endpoint = normalize_peer_llm_endpoint(
+                            &ep,
+                            peer_info.llm_endpoint.as_deref(),
+                        );
+                        for srv in &mut peer_info.discovered_servers {
+                            if let Some(rewritten) =
+                                normalize_peer_llm_endpoint(&ep, Some(&srv.endpoint))
+                            {
+                                srv.endpoint = rewritten;
+                            }
+                        }
+                        endpoint_to_node_id.insert(ep.clone(), nid.clone());
+                        reachable_node_ids.insert(nid.clone());
+                        reg_peers.peers.write().await.insert(nid, peer_info);
                     }
-                    _ => {
+                    None => {
                         if let Some(nid) = endpoint_to_node_id.get(&ep) {
                             failing_node_ids.insert(nid.clone());
                         }
@@ -435,14 +456,23 @@ pub fn spawn_background_loops(registry: PeerRegistry, config: MeshConfig) {
     });
 }
 
-/// Discovers this machine's own Tailscale IPv4 (`100.x.y.z`) if Tailscale is running.
+/// Discovers this machine's own Tailscale IPv4 (`100.x.y.z`) if Tailscale is running (cached 60s).
 pub fn detect_tailscale_self_ipv4() -> Option<String> {
+    let mtx = TAILSCALE_SELF_CACHE.get_or_init(|| StdMutex::new(None));
+    if let Ok(guard) = mtx.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return cached.clone();
+            }
+        }
+    }
     let candidates = [
         "tailscale",
         "/usr/local/bin/tailscale",
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
         r"C:\Program Files\Tailscale\tailscale.exe",
     ];
+    let mut found = None;
     for bin in candidates {
         let Ok(out) = std::process::Command::new(bin).args(["ip", "-4"]).output() else {
             continue;
@@ -455,10 +485,14 @@ pub fn detect_tailscale_self_ipv4() -> Option<String> {
             .map(str::trim)
             .find(|l| l.starts_with("100.") && l.contains('.'))
         {
-            return Some(ip.to_string());
+            found = Some(ip.to_string());
+            break;
         }
     }
-    None
+    if let Ok(mut guard) = mtx.lock() {
+        *guard = Some((Instant::now(), found.clone()));
+    }
+    found
 }
 
 /// Discovers online Tailscale peers (`(hostname, ipv4)`) via `tailscale status --json`.
@@ -546,6 +580,7 @@ async fn run_mdns_loop(registry: PeerRegistry, config: MeshConfig) -> Result<()>
     );
 
     let receiver = mdns.browse(MDNS_SERVICE_TYPE)?;
+    let mut fullname_to_node_id: HashMap<String, String> = HashMap::new();
     loop {
         match receiver.recv_async().await {
             Ok(ServiceEvent::ServiceResolved(info)) => {
@@ -555,6 +590,9 @@ async fn run_mdns_loop(registry: PeerRegistry, config: MeshConfig) -> Result<()>
                     .to_string();
                 if remote_id == registry.local_node_id {
                     continue;
+                }
+                if !remote_id.is_empty() {
+                    fullname_to_node_id.insert(info.get_fullname().to_string(), remote_id);
                 }
                 if let Some(addr) = info.get_addresses_v4().into_iter().next() {
                     let ep = format!("http://{}:{}", addr, info.get_port());
@@ -567,14 +605,25 @@ async fn run_mdns_loop(registry: PeerRegistry, config: MeshConfig) -> Result<()>
                 }
             }
             Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
-                registry
+                let removed_ep = registry
                     .discovered_endpoints
                     .write()
                     .await
                     .remove(&fullname);
-                if let Some(peer) = registry.peers.write().await.get_mut(&fullname) {
-                    peer.status = NodeStatus::Offline;
-                    peer.status_reason = Some("mDNS peer departed".to_string());
+                let maybe_nid = fullname_to_node_id.remove(&fullname);
+                let mut peers_guard = registry.peers.write().await;
+                if let Some(nid) = maybe_nid {
+                    if let Some(peer) = peers_guard.get_mut(&nid) {
+                        peer.status = NodeStatus::Offline;
+                        peer.status_reason = Some("mDNS peer departed".to_string());
+                    }
+                } else if let Some(ep) = removed_ep {
+                    for peer in peers_guard.values_mut() {
+                        if peer.endpoint == ep {
+                            peer.status = NodeStatus::Offline;
+                            peer.status_reason = Some("mDNS peer departed".to_string());
+                        }
+                    }
                 }
             }
             Ok(_) => {}
@@ -799,7 +848,8 @@ fn detect_nvidia_nvml(
     use nvml_wrapper::enums::device::UsedGpuMemory;
     use nvml_wrapper::Nvml;
 
-    let nvml = Nvml::init().ok()?;
+    static NVML_INSTANCE: OnceLock<Option<Nvml>> = OnceLock::new();
+    let nvml = NVML_INSTANCE.get_or_init(|| Nvml::init().ok()).as_ref()?;
     let count = nvml.device_count().ok()?;
     let mut devices = Vec::new();
 
@@ -991,16 +1041,37 @@ fn detect_amd_rocm(busy_util_threshold: u32, min_free_vram_gb: f64) -> Option<Ve
 
 #[cfg(target_os = "macos")]
 fn detect_apple_chip_name() -> Option<String> {
-    let out = std::process::Command::new("sysctl")
-        .args(["-n", "machdep.cpu.brand_string"])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
+    static APPLE_CHIP: OnceLock<Option<String>> = OnceLock::new();
+    APPLE_CHIP
+        .get_or_init(|| {
+            let out = std::process::Command::new("sysctl")
+                .args(["-n", "machdep.cpu.brand_string"])
+                .output()
+                .ok()?;
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        })
+        .clone()
+}
+
+fn detect_installed_agents_cached(config: &MeshConfig) -> Vec<DetectedAgent> {
+    let mtx = AGENTS_CACHE.get_or_init(|| StdMutex::new(None));
+    if let Ok(guard) = mtx.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return cached.clone();
+            }
+        }
     }
+    let fresh = detect_installed_agents(config);
+    if let Ok(mut guard) = mtx.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
 }
 
 /// Dynamically auto-detects installed AI agent CLIs, local LLM runtimes, and macOS desktop apps.
